@@ -1,18 +1,116 @@
+// Catalog & stock: products/services (KG weight selling), my stock,
+// warehouse, damage, stock adjustment/transfer, tax rates, barcode,
+// products ledger, categories/brands/units, warranty.
+import 'dart:async';
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 
 import 'core.dart';
 
-// ------------------------------ Products -----------------------------------
+bool isWeightProduct(J p) =>
+    bOf(p['sellByWeight']) || sOf(p['unitType']) == 'kg';
+
+String productPriceLabel(J p) =>
+    '${money(dOf(p['salePrice']))}${isWeightProduct(p) ? ' / kg' : ''}';
+
+/// Choose a product (search + add shortcut).
+Future<J?> chooseProduct(
+  BuildContext context, {
+  String title = 'Add Item',
+  String? type,
+}) {
+  return pickFromApi(
+    context,
+    title: title,
+    path: '/products${type == null ? '' : '?type=$type'}',
+    titleOf: (p) => sOf(p['name'], 'Product'),
+    subtitleOf: (p) =>
+        '${sOf(p['code'], sOf(p['sku']))} • ${productPriceLabel(p)} • Stock ${qtyFmt(dOf(p['stockQuantity']), weight: isWeightProduct(p))}',
+    trailingOf: (p) => money(dOf(p['salePrice'])),
+    icon: Icons.inventory_2_outlined,
+    addLabel: 'Add Product',
+    addBuilder: (_) => const ProductForm(),
+  );
+}
+
+Future<List<(String, String)>> warehouseOptions({bool inHouse = true}) async {
+  final rows = await state.api.listOrEmpty('/warehouses');
+  return [
+    if (inHouse) ('', 'InHouse'),
+    for (final w in rows) (idOf(w), sOf(w['name'])),
+  ];
+}
+
+/// Location options combining stores (InHouse) + warehouses.
+/// Value format: `store:ID` or `warehouse:ID`.
+Future<List<(String, String)>> locationOptions() async {
+  final results = await Future.wait([
+    state.api.listOrEmpty('/stores'),
+    state.api.listOrEmpty('/warehouses'),
+  ]);
+  return [
+    for (final s in results[0])
+      (
+        'store:${idOf(s)}',
+        bOf(s['isDefault']) ? 'InHouse (${sOf(s['name'])})' : sOf(s['name']),
+      ),
+    for (final w in results[1]) ('warehouse:${idOf(w)}', sOf(w['name'])),
+  ];
+}
+
+// -------------------------------- Products ---------------------------------
 class ProductsScreen extends StatefulWidget {
-  const ProductsScreen({super.key});
+  const ProductsScreen({super.key, this.ledgerMode = false, this.title});
+  final bool ledgerMode;
+  final String? title;
   @override
   State<ProductsScreen> createState() => _ProductsScreenState();
 }
 
 class _ProductsScreenState extends State<ProductsScreen> {
-  final _search = TextEditingController();
-  bool _lowOnly = false;
+  int _tab = 0;
+  int _filter = 0;
+  bool _grid = false;
+  String _q = '';
+  Timer? _debounce;
   late Future<List<J>> _future;
+
+  Future<List<J>> _load() async {
+    var rows = asList(
+      await state.api.get(
+        '/products${queryOf({'type': _tab == 0 ? 'product' : 'service', 'search': _q.isEmpty ? null : _q, 'limit': '300'})}',
+      ),
+    );
+    if (_tab == 0 && _q.isEmpty) {
+      final all = asList(await state.api.get('/products?limit=300'));
+      final ids = rows.map(idOf).toSet();
+      rows = [
+        ...rows,
+        ...all.where(
+          (p) => !ids.contains(idOf(p)) && sOf(p['type']) != 'service',
+        ),
+      ];
+    }
+    if (_filter == 1) {
+      final soon = DateTime.now().add(const Duration(days: 30));
+      rows = rows.where((p) {
+        final d = DateTime.tryParse(sOf(p['expireDate']));
+        return d != null && d.isBefore(soon);
+      }).toList();
+    } else if (_filter == 2) {
+      rows = rows
+          .where(
+            (p) =>
+                bOf(p['trackStock']) &&
+                dOf(p['stockQuantity']) <= dOf(p['lowStockThreshold']),
+          )
+          .toList();
+    }
+    return rows;
+  }
+
+  void _reload() => setState(() => _future = _load());
 
   @override
   void initState() {
@@ -20,1181 +118,3069 @@ class _ProductsScreenState extends State<ProductsScreen> {
     _future = _load();
   }
 
-  Future<List<J>> _load() {
-    final params = <String>[
-      if (_search.text.trim().isNotEmpty)
-        'search=${Uri.encodeQueryComponent(_search.text.trim())}',
-      if (_lowOnly) 'lowStock=true',
-    ];
-    return state.api
-        .get('/products${params.isEmpty ? '' : '?${params.join('&')}'}')
-        .then((r) => asList(unwrap(r)));
+  Future<void> _scan() async {
+    final code = await scanBarcode(context);
+    if (code == null || !mounted) return;
+    setState(() => _q = code);
+    _reload();
   }
 
-  void _reload() => setState(() => _future = _load());
-
-  Future<void> _edit([J? product]) async {
-    final saved = await Navigator.push<bool>(
-      context,
-      MaterialPageRoute(builder: (_) => ProductFormScreen(product: product)),
-    );
-    if (saved == true) _reload();
-  }
-
-  Future<void> _delete(J p) async {
-    if (!await confirmDialog(
-      context,
-      'Delete product?',
-      'Delete "${sOf(p['name'])}"?',
-    )) {
+  Future<void> _openDetail(J p) async {
+    if (widget.ledgerMode) {
+      await push(context, ProductLedgerScreen(product: p));
       return;
     }
-    try {
-      await state.api.delete('/products/${idOf(p)}');
-      _reload();
-    } catch (e) {
-      if (mounted) snack(context, '$e', error: true);
-    }
+    await detailSheet(
+      context,
+      title: sOf(p['name'], 'Product'),
+      rows: [
+        ('Code', sOf(p['code'], sOf(p['sku'], '—'))),
+        ('Type', titleCase(sOf(p['type'], 'product'))),
+        ('Sale Price', productPriceLabel(p)),
+        (
+          'Purchase Price',
+          money(
+            dOf(p['purchasePrice']) != 0
+                ? dOf(p['purchasePrice'])
+                : dOf(p['costPrice']),
+          ),
+        ),
+        if (dOf(p['dealerPrice']) > 0)
+          ('Dealer Price', money(dOf(p['dealerPrice']))),
+        if (dOf(p['wholesalePrice']) > 0)
+          ('Wholesale Price', money(dOf(p['wholesalePrice']))),
+        ('Stock', qtyFmt(dOf(p['stockQuantity']), weight: isWeightProduct(p))),
+        if (sOf(p['expireDate']).isNotEmpty)
+          ('Expire Date', dateFmt(p['expireDate'])),
+        if (sOf(p['rack']).isNotEmpty)
+          (
+            'Location',
+            'Rack ${sOf(p['rack'])} • Row ${sOf(p['row'])} • ${sOf(p['position'])}',
+          ),
+        if (sOf(p['description']).isNotEmpty)
+          ('Description', sOf(p['description'])),
+      ],
+      actions: [
+        FilledButton.icon(
+          onPressed: () async {
+            Navigator.pop(context);
+            final r = await push<bool>(context, ProductForm(existing: p));
+            if (r == true) _reload();
+          },
+          icon: const Icon(Icons.edit_outlined),
+          label: const Text('Edit'),
+        ),
+        OutlinedButton.icon(
+          onPressed: () {
+            Navigator.pop(context);
+            push(context, ProductLedgerScreen(product: p));
+          },
+          icon: const Icon(Icons.receipt_long_outlined),
+          label: const Text('Ledger'),
+        ),
+        OutlinedButton.icon(
+          onPressed: () async {
+            Navigator.pop(context);
+            final ok = await confirmDialog(
+              context,
+              'Delete product?',
+              '“${sOf(p['name'])}” will be removed.',
+              confirmLabel: 'Delete',
+            );
+            if (!ok || !mounted) return;
+            final done = await runAction(
+              context,
+              () async => state.api.delete('/products/${idOf(p)}'),
+              success: 'Product deleted',
+            );
+            if (done) _reload();
+          },
+          icon: const Icon(Icons.delete_outline, color: red),
+          label: const Text('Delete', style: TextStyle(color: red)),
+        ),
+      ],
+    );
   }
 
-  Future<void> _importCsv() async {
-    final ctrl = TextEditingController(
-      text: 'name,sku,salePrice,costPrice,sellByWeight,openingStock\n',
+  Widget _tile(J p) {
+    final weight = isWeightProduct(p);
+    final low =
+        bOf(p['trackStock']) &&
+        dOf(p['stockQuantity']) <= dOf(p['lowStockThreshold']);
+    return RowCard(
+      title: sOf(p['name'], 'Product'),
+      subtitle:
+          '${sOf(p['code'], sOf(p['sku']))} • ${productPriceLabel(p)}${_tab == 0 ? '\nStock: ${qtyFmt(dOf(p['stockQuantity']), weight: weight)}' : ''}',
+      trailing: money(dOf(p['salePrice'])),
+      trailingSub: weight ? 'per kg' : null,
+      badge: low ? 'Low Stock' : (weight ? 'KG' : null),
+      leading: AvatarCircle(
+        name: sOf(p['name']),
+        icon: _tab == 1
+            ? Icons.design_services_outlined
+            : Icons.inventory_2_outlined,
+      ),
+      onTap: () => _openDetail(p),
     );
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (_) => AlertDialog(
-        title: const Text('Import Products (CSV)'),
-        content: SizedBox(
-          width: 520,
+  }
+
+  @override
+  Widget build(BuildContext context) => AkScaffold(
+    title:
+        widget.title ??
+        (widget.ledgerMode ? 'Products Ledger' : 'Product List'),
+    actions: [
+      IconButton(
+        icon: Icon(_grid ? Icons.view_list_outlined : Icons.grid_view_outlined),
+        tooltip: _grid ? 'List view' : 'Grid view',
+        onPressed: () => setState(() => _grid = !_grid),
+      ),
+      PopupMenuButton<String>(
+        onSelected: (v) async {
+          final page = switch (v) {
+            'categories' => const CategoriesScreen(),
+            'brands' => const BrandsScreen(),
+            'units' => const UnitsScreen(),
+            'import' => const ImportProductsScreen(),
+            _ => const ExportProductsScreen(),
+          };
+          await push(context, page);
+          _reload();
+        },
+        itemBuilder: (_) => const [
+          PopupMenuItem(value: 'categories', child: Text('Categories')),
+          PopupMenuItem(value: 'brands', child: Text('Brands')),
+          PopupMenuItem(value: 'units', child: Text('Units')),
+          PopupMenuItem(value: 'import', child: Text('Import Products (CSV)')),
+          PopupMenuItem(value: 'export', child: Text('Export Products (CSV)')),
+        ],
+      ),
+    ],
+    fab: widget.ledgerMode
+        ? null
+        : FloatingActionButton.extended(
+            backgroundColor: primary,
+            foregroundColor: Colors.white,
+            icon: const Icon(Icons.add),
+            label: Text(_tab == 0 ? 'Add Product' : 'Add Service'),
+            onPressed: () async {
+              final r = await push<bool>(
+                context,
+                ProductForm(initialService: _tab == 1),
+              );
+              if (r == true) _reload();
+            },
+          ),
+    body: Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
           child: Column(
-            mainAxisSize: MainAxisSize.min,
             children: [
-              const Text(
-                'Paste CSV with header: name,sku,salePrice,costPrice,sellByWeight,openingStock',
-                style: TextStyle(color: Colors.grey),
+              ChipTabs(
+                labels: const ['Products', 'Services'],
+                index: _tab,
+                onChanged: (i) {
+                  _tab = i;
+                  _reload();
+                },
               ),
               const SizedBox(height: 10),
-              TextField(
-                controller: ctrl,
-                maxLines: 10,
-                decoration: const InputDecoration(labelText: 'CSV content'),
+              SearchField(
+                hint: 'Search product by name or code',
+                onChanged: (v) {
+                  _q = v;
+                  _debounce?.cancel();
+                  _debounce = Timer(const Duration(milliseconds: 350), _reload);
+                },
+                suffix: IconButton(
+                  icon: const Icon(Icons.qr_code_scanner, color: primary),
+                  tooltip: 'Scan barcode',
+                  onPressed: _scan,
+                ),
+              ),
+              const SizedBox(height: 10),
+              ChipTabs(
+                labels: const ['All', 'Expiry', 'Low Stock'],
+                index: _filter,
+                onChanged: (i) {
+                  _filter = i;
+                  _reload();
+                },
               ),
             ],
           ),
         ),
+        Expanded(
+          child: AsyncView<List<J>>(
+            future: _future,
+            onRetry: _reload,
+            isEmpty: (d) => d.isEmpty,
+            emptyMessage: _tab == 0
+                ? 'No products found.\nTap Add Product to create one.'
+                : 'No services found.\nTap Add Service to create one.',
+            emptyIcon: Icons.inventory_2_outlined,
+            builder: (rows) => _grid
+                ? GridView.builder(
+                    padding: const EdgeInsets.fromLTRB(16, 4, 16, 90),
+                    gridDelegate:
+                        const SliverGridDelegateWithFixedCrossAxisCount(
+                          crossAxisCount: 2,
+                          mainAxisSpacing: 12,
+                          crossAxisSpacing: 12,
+                          childAspectRatio: 0.92,
+                        ),
+                    itemCount: rows.length,
+                    itemBuilder: (_, i) {
+                      final p = rows[i];
+                      return Card(
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(18),
+                          onTap: () => _openDetail(p),
+                          child: Padding(
+                            padding: const EdgeInsets.all(14),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                AvatarCircle(
+                                  name: sOf(p['name']),
+                                  size: 48,
+                                  icon: Icons.inventory_2_outlined,
+                                ),
+                                const SizedBox(height: 10),
+                                Text(
+                                  sOf(p['name']),
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                                const Spacer(),
+                                Text(
+                                  productPriceLabel(p),
+                                  style: const TextStyle(
+                                    color: primary,
+                                    fontWeight: FontWeight.w800,
+                                  ),
+                                ),
+                                Text(
+                                  'Stock ${qtyFmt(dOf(p['stockQuantity']), weight: isWeightProduct(p))}',
+                                  style: const TextStyle(
+                                    color: muted,
+                                    fontSize: 12,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      );
+                    },
+                  )
+                : ListView.separated(
+                    padding: const EdgeInsets.fromLTRB(16, 4, 16, 90),
+                    itemCount: rows.length,
+                    separatorBuilder: (_, __) => const SizedBox(height: 10),
+                    itemBuilder: (_, i) => _tile(rows[i]),
+                  ),
+          ),
+        ),
+      ],
+    ),
+  );
+}
+
+// ------------------------------ Product form -------------------------------
+class _VariantRow {
+  final name = TextEditingController();
+  final price = TextEditingController();
+}
+
+class _ConversionRow {
+  final unit = TextEditingController();
+  final factor = TextEditingController();
+  final purchase = TextEditingController();
+  final sale = TextEditingController();
+}
+
+class ProductForm extends StatefulWidget {
+  const ProductForm({super.key, this.existing, this.initialService = false});
+  final J? existing;
+  final bool initialService;
+  @override
+  State<ProductForm> createState() => _ProductFormState();
+}
+
+class _ProductFormState extends State<ProductForm> {
+  final _formKey = GlobalKey<FormState>();
+  final _name = TextEditingController();
+  final _code = TextEditingController();
+  final _purchase = TextEditingController();
+  final _sale = TextEditingController();
+  final _dealer = TextEditingController();
+  final _wholesale = TextEditingController();
+  final _onlinePrice = TextEditingController();
+  final _qty = TextEditingController();
+  final _manufacturer = TextEditingController();
+  final _lowStock = TextEditingController(text: '5');
+  final _rack = TextEditingController();
+  final _row = TextEditingController();
+  final _position = TextEditingController();
+  final _description = TextEditingController();
+  final _duration = TextEditingController();
+  final _perHour = TextEditingController();
+  final _warranty = TextEditingController();
+
+  bool _service = false;
+  bool _sellByWeight = true;
+  String _imageUrl = '';
+  String? _warehouseId = '';
+  String? _unitId;
+  String _unitName = 'KG';
+  String? _categoryId;
+  String? _subcategoryId;
+  String? _brandId;
+  String? _taxRateId;
+  String _taxType = 'exclusive';
+  DateTime? _mfgDate;
+  DateTime? _expireDate;
+  bool _hasVariants = false;
+  bool _featured = false;
+  bool _trackSerial = false;
+  bool _onlineShop = true;
+  final _variants = <_VariantRow>[];
+  final _conversions = <_ConversionRow>[];
+
+  List<(String, String)> _warehouses = [('', 'InHouse')];
+  List<J> _units = [];
+  List<J> _categories = [];
+  List<J> _brands = [];
+  List<J> _taxRates = [];
+  bool _saving = false;
+  double _existingQty = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _service = widget.initialService;
+    final e = widget.existing;
+    if (e != null) {
+      _service = sOf(e['type']) == 'service';
+      _name.text = sOf(e['name']);
+      _code.text = sOf(e['code'], sOf(e['sku']));
+      _purchase.text = _num(
+        dOf(e['purchasePrice']) != 0
+            ? dOf(e['purchasePrice'])
+            : dOf(e['costPrice']),
+      );
+      _sale.text = _num(dOf(e['salePrice']));
+      _dealer.text = dOf(e['dealerPrice']) == 0
+          ? ''
+          : _num(dOf(e['dealerPrice']));
+      _wholesale.text = dOf(e['wholesalePrice']) == 0
+          ? ''
+          : _num(dOf(e['wholesalePrice']));
+      _onlinePrice.text = dOf(e['onlinePrice']) == 0
+          ? ''
+          : _num(dOf(e['onlinePrice']));
+      _existingQty = dOf(e['stockQuantity']);
+      _qty.text = _num(_existingQty);
+      _lowStock.text = _num(dOf(e['lowStockThreshold']));
+      _rack.text = sOf(e['rack']);
+      _row.text = sOf(e['row']);
+      _position.text = sOf(e['position']);
+      _description.text = sOf(e['description']);
+      _duration.text = dOf(e['durationMinutes']) == 0
+          ? ''
+          : _num(dOf(e['durationMinutes']));
+      _perHour.text = dOf(e['perHourRate']) == 0
+          ? ''
+          : _num(dOf(e['perHourRate']));
+      _warranty.text = dOf(e['warrantyMonths']) == 0
+          ? ''
+          : _num(dOf(e['warrantyMonths']));
+      _sellByWeight = isWeightProduct(e);
+      _imageUrl = sOf(e['imageUrl']);
+      _warehouseId = sOf(e['warehouseId']);
+      _unitId = sOf(e['unitId']).isEmpty ? null : sOf(e['unitId']);
+      _categoryId = sOf(e['categoryId']).isEmpty ? null : sOf(e['categoryId']);
+      _subcategoryId = sOf(e['subcategoryId']).isEmpty
+          ? null
+          : sOf(e['subcategoryId']);
+      _brandId = sOf(e['brandId']).isEmpty ? null : sOf(e['brandId']);
+      _taxRateId = sOf(e['taxRateId']).isEmpty ? null : sOf(e['taxRateId']);
+      _taxType = sOf(e['taxType'], 'exclusive');
+      _mfgDate = DateTime.tryParse(sOf(e['manufactureDate']));
+      _expireDate = DateTime.tryParse(sOf(e['expireDate']));
+      _featured = bOf(e['isFeatured']);
+      _trackSerial = bOf(e['trackSerial']);
+      _onlineShop = e['onlineShop'] != false;
+      final vars = asList(e['variants']);
+      _hasVariants = vars.isNotEmpty;
+      for (final v in vars) {
+        _variants.add(
+          _VariantRow()
+            ..name.text = sOf(v['name'])
+            ..price.text = _num(dOf(v['salePrice'])),
+        );
+      }
+    }
+    _loadLookups();
+  }
+
+  String _num(double v) =>
+      v == v.truncateToDouble() ? v.toStringAsFixed(0) : v.toString();
+
+  Future<void> _loadLookups() async {
+    final results = await Future.wait([
+      warehouseOptions(),
+      state.api.listOrEmpty('/units'),
+      state.api.listOrEmpty('/categories'),
+      state.api.listOrEmpty('/brands'),
+      state.api.listOrEmpty('/tax-rates'),
+    ]);
+    if (!mounted) return;
+    setState(() {
+      _warehouses = results[0] as List<(String, String)>;
+      _units = results[1] as List<J>;
+      _categories = results[2] as List<J>;
+      _brands = results[3] as List<J>;
+      _taxRates = results[4] as List<J>;
+      if (_unitId != null) {
+        final u = _units.where((u) => idOf(u) == _unitId).firstOrNull;
+        if (u != null) _unitName = sOf(u['name']);
+      }
+    });
+  }
+
+  double get _margin {
+    final sale = double.tryParse(_sale.text.trim()) ?? 0;
+    final purchase = double.tryParse(_purchase.text.trim()) ?? 0;
+    if (sale <= 0) return 0;
+    return (sale - purchase) / sale * 100;
+  }
+
+  Future<String?> _quickAdd(String path, String label) async {
+    final c = TextEditingController();
+    final name = await showDialog<String>(
+      context: context,
+      builder: (_) => AlertDialog(
+        title: Text('Add $label'),
+        content: TextField(
+          controller: c,
+          decoration: InputDecoration(labelText: '$label Name'),
+        ),
         actions: [
           TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: Text(tr('cancel')),
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Cancel'),
           ),
           FilledButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: const Text('Import'),
+            onPressed: () => Navigator.pop(context, c.text.trim()),
+            child: const Text('Add'),
           ),
         ],
       ),
     );
-    if (ok != true) return;
-    final lines = ctrl.text.trim().split('\n');
+    if (name == null || name.isEmpty) return null;
+    try {
+      final res = await state.api.post(path, {'name': name});
+      await _loadLookups();
+      return idOf(asMap(unwrap(res)));
+    } catch (e) {
+      if (mounted) snack(context, '$e', error: true);
+      return null;
+    }
+  }
+
+  Future<void> _save() async {
+    if (!(_formKey.currentState?.validate() ?? false)) return;
+    setState(() => _saving = true);
+    final ok = await runAction(context, () async {
+      var brandId = _brandId;
+      if (brandId == null && _manufacturer.text.trim().isNotEmpty) {
+        final existing = _brands
+            .where(
+              (b) =>
+                  sOf(b['name']).toLowerCase() ==
+                  _manufacturer.text.trim().toLowerCase(),
+            )
+            .firstOrNull;
+        if (existing != null) {
+          brandId = idOf(existing);
+        } else {
+          final res = await state.api.post('/brands', {
+            'name': _manufacturer.text.trim(),
+          });
+          brandId = idOf(asMap(unwrap(res)));
+        }
+      }
+      final taxRate = _taxRates.where((t) => idOf(t) == _taxRateId).firstOrNull;
+      final payload = <String, dynamic>{
+        'name': _name.text.trim(),
+        'code': _code.text.trim(),
+        'barcode': _code.text.trim(),
+        'type': _service ? 'service' : 'product',
+        'purchasePrice': double.tryParse(_purchase.text.trim()) ?? 0,
+        'costPrice': double.tryParse(_purchase.text.trim()) ?? 0,
+        'salePrice': double.tryParse(_sale.text.trim()) ?? 0,
+        'dealerPrice': double.tryParse(_dealer.text.trim()) ?? 0,
+        'wholesalePrice': double.tryParse(_wholesale.text.trim()) ?? 0,
+        'onlinePrice': double.tryParse(_onlinePrice.text.trim()) ?? 0,
+        'sellByWeight': !_service && _sellByWeight,
+        'unitType': _service ? 'unit' : (_sellByWeight ? 'kg' : 'unit'),
+        if (_unitId != null) 'unitId': _unitId,
+        if (_categoryId != null) 'categoryId': _categoryId,
+        if (_subcategoryId != null) 'subcategoryId': _subcategoryId,
+        if (brandId != null && brandId.isNotEmpty) 'brandId': brandId,
+        if (_taxRateId != null) 'taxRateId': _taxRateId,
+        'taxRateBps': taxRate == null
+            ? 0
+            : (dOf(taxRate['ratePercent']) * 100).round(),
+        'taxType': _taxType,
+        'trackStock': !_service,
+        'lowStockThreshold': double.tryParse(_lowStock.text.trim()) ?? 5,
+        'imageUrl': _imageUrl,
+        'isFeatured': _featured,
+        'trackSerial': _trackSerial,
+        'onlineShop': _onlineShop,
+        'rack': _rack.text.trim(),
+        'row': _row.text.trim(),
+        'position': _position.text.trim(),
+        if (_mfgDate != null) 'manufactureDate': isoDate(_mfgDate!),
+        if (_expireDate != null) 'expireDate': isoDate(_expireDate!),
+        'description': _description.text.trim(),
+        'warrantyMonths': double.tryParse(_warranty.text.trim()) ?? 0,
+        if (_service)
+          'durationMinutes': double.tryParse(_duration.text.trim()) ?? 0,
+        if (_service) 'perHourRate': double.tryParse(_perHour.text.trim()) ?? 0,
+        if (_warehouseId != null && _warehouseId!.isNotEmpty)
+          'warehouseId': _warehouseId,
+        'variants': _hasVariants
+            ? [
+                for (final v in _variants)
+                  if (v.name.text.trim().isNotEmpty)
+                    {
+                      'name': v.name.text.trim(),
+                      'salePrice': double.tryParse(v.price.text.trim()) ?? 0,
+                    },
+              ]
+            : [],
+      };
+      J saved;
+      if (widget.existing != null) {
+        saved = asMap(
+          unwrap(
+            await state.api.patch(
+              '/products/${idOf(widget.existing!)}',
+              payload,
+            ),
+          ),
+        );
+      } else {
+        saved = asMap(unwrap(await state.api.post('/products', payload)));
+      }
+      // Opening / adjusted quantity (decimal KG supported).
+      if (!_service) {
+        final qty = double.tryParse(_qty.text.trim()) ?? 0;
+        final delta = widget.existing == null ? qty : qty - _existingQty;
+        if (delta != 0) {
+          await state.api.post('/stock/adjustments', {
+            'productId': idOf(saved),
+            'quantity': delta.abs(),
+            'direction': delta >= 0 ? 'in' : 'out',
+            if (_warehouseId != null && _warehouseId!.isNotEmpty)
+              'warehouseId': _warehouseId,
+            'reason': widget.existing == null
+                ? 'Opening stock'
+                : 'Quantity edited on product form',
+          });
+        }
+      }
+      // Unit conversions are stored on the selected unit.
+      final conversions = [
+        for (final c in _conversions)
+          if (c.unit.text.trim().isNotEmpty)
+            {
+              'unitName': c.unit.text.trim(),
+              'factor': double.tryParse(c.factor.text.trim()) ?? 1,
+              'purchasePrice': double.tryParse(c.purchase.text.trim()) ?? 0,
+              'salePrice': double.tryParse(c.sale.text.trim()) ?? 0,
+            },
+      ];
+      if (conversions.isNotEmpty && _unitId != null) {
+        await state.api.patch('/units/$_unitId', {'conversions': conversions});
+      }
+    }, success: _service ? 'Service saved' : 'Product saved');
+    if (mounted) setState(() => _saving = false);
+    if (ok && mounted) Navigator.pop(context, true);
+  }
+
+  Widget _lookupField({
+    required String label,
+    required String? value,
+    required List<J> rows,
+    required ValueChanged<String?> onChanged,
+    String? addPath,
+    String? addLabel,
+    String Function(J)? labelOf,
+  }) => Row(
+    crossAxisAlignment: CrossAxisAlignment.end,
+    children: [
+      Expanded(
+        child: DropField<String>(
+          label: label,
+          value: value,
+          hint: 'Select $label',
+          items: dropItems([
+            for (final r in rows) (idOf(r), labelOf?.call(r) ?? sOf(r['name'])),
+          ]),
+          onChanged: onChanged,
+        ),
+      ),
+      if (addPath != null)
+        Padding(
+          padding: const EdgeInsets.only(bottom: 14, left: 8),
+          child: IconButton.filledTonal(
+            tooltip: 'Quick add $label',
+            icon: const Icon(Icons.add),
+            onPressed: () async {
+              final id = await _quickAdd(addPath, addLabel ?? label);
+              if (id != null) onChanged(id);
+            },
+          ),
+        ),
+    ],
+  );
+
+  @override
+  Widget build(BuildContext context) {
+    final subcategories = _categories
+        .where((c) => sOf(c['parentId']) == (_categoryId ?? ''))
+        .toList();
+    final topCategories = _categories
+        .where((c) => sOf(c['parentId']).isEmpty)
+        .toList();
+    return FormScaffold(
+      title: widget.existing != null
+          ? 'Update ${_service ? 'Service' : 'Product'}'
+          : 'Add ${_service ? 'Service' : 'Product'}',
+      formKey: _formKey,
+      saving: _saving,
+      onSave: _save,
+      children: [
+        SegmentedButton<bool>(
+          segments: const [
+            ButtonSegment(
+              value: false,
+              label: Text('Products'),
+              icon: Icon(Icons.inventory_2_outlined),
+            ),
+            ButtonSegment(
+              value: true,
+              label: Text('Service'),
+              icon: Icon(Icons.design_services_outlined),
+            ),
+          ],
+          selected: {_service},
+          onSelectionChanged: (s) => setState(() => _service = s.first),
+        ),
+        const SizedBox(height: 16),
+        PhotoPlaceholder(
+          label: 'Add Photo',
+          url: _imageUrl,
+          onChanged: (v) => setState(() => _imageUrl = v),
+        ),
+        akField(
+          _name,
+          _service ? 'Service Name' : 'Product Name',
+          required: true,
+        ),
+        if (!_service)
+          DropField<String>(
+            label: 'Warehouse',
+            value: _warehouseId ?? '',
+            items: dropItems(_warehouses),
+            onChanged: (v) => setState(() => _warehouseId = v),
+          ),
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.end,
+          children: [
+            Expanded(
+              child: akField(
+                _code,
+                'Code',
+                required: true,
+                hint: 'Enter code or scan',
+                icon: Icons.qr_code_2,
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.only(bottom: 14, left: 8),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  IconButton.filledTonal(
+                    tooltip: 'Scan barcode',
+                    icon: const Icon(Icons.qr_code_scanner),
+                    onPressed: () async {
+                      final code = await scanBarcode(context);
+                      if (code != null) setState(() => _code.text = code);
+                    },
+                  ),
+                  IconButton.filledTonal(
+                    tooltip: 'Generate code',
+                    icon: const Icon(Icons.autorenew),
+                    onPressed: () => setState(
+                      () => _code.text =
+                          'AK${DateTime.now().millisecondsSinceEpoch.toString().substring(5)}${math.Random().nextInt(90) + 10}',
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+        if (!_service)
+          SwitchRow(
+            label: 'Sell by weight (KG)',
+            subtitle: 'Price per KG, decimal quantity like 0.25 kg / 250 g',
+            value: _sellByWeight,
+            onChanged: (v) => setState(() {
+              _sellByWeight = v;
+              _unitName = v ? 'KG' : 'PIECES';
+            }),
+          ),
+        if (_service) ...[
+          numField(_duration, 'Duration (minutes)', required: true),
+          numField(_perHour, 'Per Hour Charge'),
+        ],
+        Row(
+          children: [
+            Expanded(
+              child: numField(
+                _purchase,
+                _service ? 'Service Cost' : 'Purchase Price',
+                required: true,
+                onChanged: (_) => setState(() {}),
+              ),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: numField(
+                _sale,
+                'Sale Price',
+                required: true,
+                hint: _sellByWeight && !_service ? 'per KG' : '0',
+                onChanged: (_) => setState(() {}),
+              ),
+            ),
+          ],
+        ),
+        Row(
+          children: [
+            Expanded(child: numField(_dealer, 'Dealer Price')),
+            const SizedBox(width: 12),
+            Expanded(child: numField(_wholesale, 'WholeSale Price')),
+          ],
+        ),
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(14),
+            child: Row(
+              children: [
+                const Icon(Icons.percent, color: primary),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    'Margin: ${_margin.toStringAsFixed(1)}%',
+                    style: const TextStyle(fontWeight: FontWeight.w800),
+                  ),
+                ),
+                Text(
+                  _taxType == 'exclusive'
+                      ? 'Exc. Tax'
+                      : (_taxType == 'inclusive' ? 'Inc. Tax' : 'No Tax'),
+                  style: const TextStyle(
+                    color: muted,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 14),
+        if (!_service)
+          Row(
+            children: [
+              Expanded(
+                child: numField(
+                  _qty,
+                  _sellByWeight ? 'Qty (KG)' : 'Qty',
+                  required: true,
+                  hint: _sellByWeight ? 'e.g. 12.5' : '0',
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: _lookupField(
+                  label: 'Select Unit',
+                  value: _unitId,
+                  rows: _units,
+                  addPath: '/units',
+                  addLabel: 'Unit',
+                  labelOf: (u) =>
+                      '${sOf(u['name'])}${sOf(u['shortName']).isEmpty ? '' : ' (${sOf(u['shortName'])})'}',
+                  onChanged: (v) => setState(() {
+                    _unitId = v;
+                    final u = _units.where((u) => idOf(u) == v).firstOrNull;
+                    if (u != null) {
+                      _unitName = sOf(u['name']);
+                      if (bOf(u['isWeight']) ||
+                          _unitName.toLowerCase().contains('kg')) {
+                        _sellByWeight = true;
+                      }
+                    }
+                  }),
+                ),
+              ),
+            ],
+          ),
+        if (!_service)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 10),
+            child: Text(
+              'Unit: $_unitName${_sellByWeight ? ' — weight selling on' : ''}',
+              style: const TextStyle(color: muted, fontSize: 12.5),
+            ),
+          ),
+        _lookupField(
+          label: 'Category',
+          value: _categoryId,
+          rows: topCategories.isEmpty ? _categories : topCategories,
+          addPath: '/categories',
+          addLabel: 'Category',
+          onChanged: (v) => setState(() {
+            _categoryId = v;
+            _subcategoryId = null;
+          }),
+        ),
+        if (!_service)
+          _lookupField(
+            label: 'Sub-category',
+            value: _subcategoryId,
+            rows: subcategories,
+            onChanged: (v) => setState(() => _subcategoryId = v),
+          ),
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.end,
+          children: [
+            Expanded(
+              child: _lookupField(
+                label: 'Select Tax',
+                value: _taxRateId,
+                rows: _taxRates,
+                labelOf: (t) => '${sOf(t['name'])} (${dOf(t['ratePercent'])}%)',
+                onChanged: (v) => setState(() => _taxRateId = v),
+              ),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: DropField<String>(
+                label: 'Tax Type',
+                value: _taxType,
+                items: dropItems(const [
+                  ('exclusive', 'Exclusive'),
+                  ('inclusive', 'Inclusive'),
+                  ('none', 'No Tax'),
+                ]),
+                onChanged: (v) => setState(() => _taxType = v ?? 'exclusive'),
+              ),
+            ),
+          ],
+        ),
+        if (!_service) ...[
+          akField(_manufacturer, 'Manufacturer'),
+          _lookupField(
+            label: 'Brand',
+            value: _brandId,
+            rows: _brands,
+            addPath: '/brands',
+            addLabel: 'Brand',
+            onChanged: (v) => setState(() => _brandId = v),
+          ),
+          Row(
+            children: [
+              Expanded(
+                child: DateField(
+                  label: 'Manufacture Date',
+                  value: _mfgDate,
+                  onChanged: (d) => setState(() => _mfgDate = d),
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: DateField(
+                  label: 'Expire Date',
+                  value: _expireDate,
+                  onChanged: (d) => setState(() => _expireDate = d),
+                ),
+              ),
+            ],
+          ),
+          SwitchRow(
+            label: 'Has Variants?',
+            value: _hasVariants,
+            onChanged: (v) => setState(() {
+              _hasVariants = v;
+              if (v && _variants.isEmpty) _variants.add(_VariantRow());
+            }),
+          ),
+          if (_hasVariants) ...[
+            for (var i = 0; i < _variants.length; i++)
+              Row(
+                children: [
+                  Expanded(
+                    child: akField(_variants[i].name, 'Variant ${i + 1} Name'),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: numField(_variants[i].price, 'Variant Price'),
+                  ),
+                  IconButton(
+                    icon: const Icon(Icons.remove_circle_outline, color: red),
+                    onPressed: () => setState(() => _variants.removeAt(i)),
+                  ),
+                ],
+              ),
+            OutlinedButton.icon(
+              onPressed: () => setState(() => _variants.add(_VariantRow())),
+              icon: const Icon(Icons.add),
+              label: const Text('Add Variant'),
+            ),
+            const SizedBox(height: 12),
+          ],
+          SwitchRow(
+            label: 'Mark as Featured Product',
+            value: _featured,
+            onChanged: (v) => setState(() => _featured = v),
+          ),
+          SwitchRow(
+            label: 'Enable Serial Number',
+            value: _trackSerial,
+            onChanged: (v) => setState(() => _trackSerial = v),
+          ),
+          numField(_lowStock, 'Low Stock Alert'),
+        ],
+        SwitchRow(
+          label: 'Show in Online Shop',
+          value: _onlineShop,
+          onChanged: (v) => setState(() => _onlineShop = v),
+        ),
+        if (_onlineShop) numField(_onlinePrice, 'Online Price (Optional)'),
+        if (!_service) ...[
+          Row(
+            children: [
+              Expanded(child: akField(_rack, 'Rack')),
+              const SizedBox(width: 10),
+              Expanded(child: akField(_row, 'Row')),
+              const SizedBox(width: 10),
+              Expanded(child: akField(_position, 'Position')),
+            ],
+          ),
+          const SectionTitle('Unit Conversions'),
+          for (var i = 0; i < _conversions.length; i++) ...[
+            Row(
+              children: [
+                Expanded(
+                  child: akField(_conversions[i].unit, 'Unit (e.g. Gram)'),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: numField(_conversions[i].factor, 'Factor (of KG)'),
+                ),
+                IconButton(
+                  icon: const Icon(Icons.remove_circle_outline, color: red),
+                  onPressed: () => setState(() => _conversions.removeAt(i)),
+                ),
+              ],
+            ),
+            Row(
+              children: [
+                Expanded(
+                  child: numField(_conversions[i].purchase, 'Purchase / unit'),
+                ),
+                const SizedBox(width: 10),
+                Expanded(child: numField(_conversions[i].sale, 'Sale / unit')),
+              ],
+            ),
+          ],
+          OutlinedButton.icon(
+            onPressed: () => setState(() => _conversions.add(_ConversionRow())),
+            icon: const Icon(Icons.add),
+            label: const Text('Add Unit Conversion'),
+          ),
+          const SizedBox(height: 6),
+          const Text(
+            'Conversions save on the selected unit (e.g. Gram = 0.001 of KG).',
+            style: TextStyle(color: muted, fontSize: 12),
+          ),
+          const SizedBox(height: 12),
+          numField(_warranty, 'Warranty (months, Optional)'),
+        ],
+        akField(
+          _description,
+          _service ? 'Work Description' : 'Product Description',
+          maxLines: 3,
+        ),
+      ],
+    );
+  }
+}
+
+// --------------------------------- My Stock --------------------------------
+class MyStockScreen extends StatefulWidget {
+  const MyStockScreen({super.key});
+  @override
+  State<MyStockScreen> createState() => _MyStockScreenState();
+}
+
+class _MyStockScreenState extends State<MyStockScreen> {
+  String? _warehouseId; // null = all, '' = InHouse
+  String _q = '';
+  late Future<(List<J>, List<J>)> _future;
+
+  Future<(List<J>, List<J>)> _load() async {
+    final results = await Future.wait([
+      state.api.get('/stock').then(asList),
+      state.api.listOrEmpty('/warehouses'),
+    ]);
+    return (results[0], results[1]);
+  }
+
+  void _reload() => setState(() => _future = _load());
+
+  @override
+  void initState() {
+    super.initState();
+    _future = _load();
+  }
+
+  @override
+  Widget build(BuildContext context) => AkScaffold(
+    title: 'My Stock',
+    body: AsyncView<(List<J>, List<J>)>(
+      future: _future,
+      onRetry: _reload,
+      builder: (data) {
+        final (rows, warehouses) = data;
+        double qtyOf(J r) {
+          if (_warehouseId == null) return dOf(r['quantity']);
+          final levels = asList(r['levels']);
+          if (_warehouseId!.isEmpty) {
+            return levels
+                .where((l) => sOf(l['locationType']) == 'store')
+                .fold<double>(0, (a, l) => a + dOf(l['quantity']));
+          }
+          return levels
+              .where((l) => sOf(l['locationId']) == _warehouseId)
+              .fold<double>(0, (a, l) => a + dOf(l['quantity']));
+        }
+
+        final filtered = rows.where((r) {
+          final p = asMap(r['product']);
+          return _q.isEmpty ||
+              '${sOf(p['name'])} ${sOf(p['code'])}'.toLowerCase().contains(_q);
+        }).toList();
+        final totalQty = filtered.fold<double>(0, (a, r) => a + qtyOf(r));
+        double value(String field) => filtered.fold<double>(
+          0,
+          (a, r) => a + qtyOf(r) * dOf(asMap(r['product'])[field]),
+        );
+        final cards = <(String, String, IconData, Color)>[
+          (
+            'Total Products',
+            '${filtered.length}',
+            Icons.inventory_2_outlined,
+            primary,
+          ),
+          ('Total Quantity', qtyFmt(totalQty), Icons.scale_outlined, purple),
+          (
+            'Purchase Value',
+            money(value('costPrice')),
+            Icons.shopping_cart_outlined,
+            amber,
+          ),
+          ('Sale Value', money(value('salePrice')), Icons.sell_outlined, green),
+          (
+            'Wholesale Value',
+            money(value('wholesalePrice')),
+            Icons.storefront_outlined,
+            const Color(0xFF0EA5A4),
+          ),
+          (
+            'Dealer Value',
+            money(value('dealerPrice')),
+            Icons.handshake_outlined,
+            const Color(0xFFEC4899),
+          ),
+        ];
+        return ListView(
+          padding: const EdgeInsets.fromLTRB(16, 14, 16, 24),
+          children: [
+            GridView.builder(
+              shrinkWrap: true,
+              physics: const NeverScrollableScrollPhysics(),
+              gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                crossAxisCount: 2,
+                mainAxisSpacing: 10,
+                crossAxisSpacing: 10,
+                childAspectRatio: 1.55,
+              ),
+              itemCount: cards.length,
+              itemBuilder: (_, i) => StatMini(
+                label: cards[i].$1,
+                value: cards[i].$2,
+                icon: cards[i].$3,
+                color: cards[i].$4,
+              ),
+            ),
+            const SizedBox(height: 14),
+            ChipTabs(
+              labels: [
+                'All Warehouses',
+                'InHouse',
+                for (final w in warehouses) sOf(w['name']),
+              ],
+              index: _warehouseId == null
+                  ? 0
+                  : _warehouseId!.isEmpty
+                  ? 1
+                  : 2 + warehouses.indexWhere((w) => idOf(w) == _warehouseId),
+              onChanged: (i) => setState(() {
+                _warehouseId = i == 0
+                    ? null
+                    : (i == 1 ? '' : idOf(warehouses[i - 2]));
+              }),
+            ),
+            const SizedBox(height: 10),
+            SearchField(
+              hint: 'Search stock by name or code',
+              onChanged: (v) => setState(() => _q = v.toLowerCase()),
+            ),
+            const SizedBox(height: 12),
+            if (filtered.isEmpty)
+              const SizedBox(
+                height: 220,
+                child: EmptyView(
+                  message: 'No stock yet. Add products with quantity.',
+                  icon: Icons.inventory_2_outlined,
+                ),
+              ),
+            for (final r in filtered)
+              Builder(
+                builder: (context) {
+                  final p = asMap(r['product']);
+                  final qty = qtyOf(r);
+                  return Padding(
+                    padding: const EdgeInsets.only(bottom: 10),
+                    child: RowCard(
+                      title: sOf(p['name'], 'Product'),
+                      subtitle:
+                          '${sOf(p['code'])} • ${productPriceLabel(p)} • Value ${money(qty * dOf(p['costPrice']))}',
+                      trailing: qtyFmt(qty, weight: isWeightProduct(p)),
+                      trailingSub: 'In stock',
+                      badge: bOf(r['lowStock']) ? 'Low Stock' : null,
+                      leading: AvatarCircle(
+                        name: sOf(p['name']),
+                        icon: Icons.inventory_2_outlined,
+                      ),
+                      onTap: () =>
+                          push(context, ProductLedgerScreen(product: p)),
+                    ),
+                  );
+                },
+              ),
+          ],
+        );
+      },
+    ),
+  );
+}
+
+// ------------------------------- Warehouse ---------------------------------
+class WarehouseScreen extends StatefulWidget {
+  const WarehouseScreen({super.key});
+  @override
+  State<WarehouseScreen> createState() => _WarehouseScreenState();
+}
+
+class _WarehouseScreenState extends State<WarehouseScreen> {
+  late Future<(List<J>, List<J>)> _future;
+  Future<(List<J>, List<J>)> _load() async {
+    final results = await Future.wait([
+      state.api.listOrEmpty('/stores'),
+      state.api.listOrEmpty('/warehouses'),
+    ]);
+    return (results[0], results[1]);
+  }
+
+  void _reload() => setState(() => _future = _load());
+
+  @override
+  void initState() {
+    super.initState();
+    _future = _load();
+  }
+
+  Future<void> _addSheet([J? existing]) async {
+    final name = TextEditingController(text: sOf(existing?['name']));
+    final address = TextEditingController(text: sOf(existing?['address']));
+    final phone = TextEditingController(text: sOf(existing?['phone']));
+    final done = await showModalBottomSheet<bool>(
+      context: context,
+      isScrollControlled: true,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      ),
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: EdgeInsets.fromLTRB(
+            20,
+            16,
+            20,
+            20 + MediaQuery.of(ctx).viewInsets.bottom,
+          ),
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  existing == null ? 'Add Warehouse' : 'Edit Warehouse',
+                  style: const TextStyle(
+                    fontSize: 17,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+                const SizedBox(height: 14),
+                akField(name, 'Warehouse Name', required: true),
+                akField(address, 'Address', maxLines: 2),
+                akField(phone, 'Phone', keyboard: TextInputType.phone),
+                FilledButton.icon(
+                  onPressed: () async {
+                    if (name.text.trim().isEmpty) {
+                      snack(ctx, 'Warehouse name is required', error: true);
+                      return;
+                    }
+                    final payload = {
+                      'name': name.text.trim(),
+                      'address': address.text.trim(),
+                      'phone': phone.text.trim(),
+                    };
+                    final ok = await runAction(ctx, () async {
+                      if (existing != null) {
+                        await state.api.patch(
+                          '/warehouses/${idOf(existing)}',
+                          payload,
+                        );
+                      } else {
+                        await state.api.post('/warehouses', payload);
+                      }
+                    }, success: 'Warehouse saved');
+                    if (ok && ctx.mounted) Navigator.pop(ctx, true);
+                  },
+                  icon: const Icon(Icons.check),
+                  label: const Text('Save'),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    if (done == true) _reload();
+  }
+
+  @override
+  Widget build(BuildContext context) => AkScaffold(
+    title: 'Warehouse List',
+    fab: FloatingActionButton(
+      backgroundColor: primary,
+      foregroundColor: Colors.white,
+      onPressed: () => _addSheet(),
+      child: const Icon(Icons.add),
+    ),
+    body: AsyncView<(List<J>, List<J>)>(
+      future: _future,
+      onRetry: _reload,
+      builder: (data) {
+        final (stores, warehouses) = data;
+        return ListView(
+          padding: const EdgeInsets.fromLTRB(16, 14, 16, 90),
+          children: [
+            for (final s in stores)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 10),
+                child: RowCard(
+                  title: bOf(s['isDefault']) ? 'InHouse' : sOf(s['name']),
+                  subtitle:
+                      '${sOf(s['name'])}${sOf(s['address']).isEmpty ? '' : ' • ${sOf(s['address'])}'}',
+                  badge: 'Default',
+                  leading: const IconBadge(
+                    icon: Icons.storefront_outlined,
+                    color: primary,
+                  ),
+                ),
+              ),
+            if (warehouses.isEmpty)
+              const SizedBox(
+                height: 200,
+                child: EmptyView(
+                  message:
+                      'No extra warehouses yet.\nTap + to add a warehouse.',
+                  icon: Icons.warehouse_outlined,
+                ),
+              ),
+            for (final w in warehouses)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 10),
+                child: RowCard(
+                  title: sOf(w['name'], 'Warehouse'),
+                  subtitle:
+                      '${sOf(w['address'])}${sOf(w['phone']).isEmpty ? '' : ' • ${sOf(w['phone'])}'}',
+                  leading: const IconBadge(
+                    icon: Icons.warehouse_outlined,
+                    color: purple,
+                  ),
+                  onTap: () => _addSheet(w),
+                  onLongPress: () async {
+                    final ok = await confirmDialog(
+                      context,
+                      'Delete warehouse?',
+                      'Stock in this warehouse must be moved first.',
+                      confirmLabel: 'Delete',
+                    );
+                    if (!ok || !context.mounted) return;
+                    final done = await runAction(
+                      context,
+                      () async => state.api.delete('/warehouses/${idOf(w)}'),
+                      success: 'Warehouse deleted',
+                    );
+                    if (done) _reload();
+                  },
+                ),
+              ),
+            const Text(
+              'Tap to edit • Long-press to delete',
+              textAlign: TextAlign.center,
+              style: TextStyle(color: muted, fontSize: 11.5),
+            ),
+          ],
+        );
+      },
+    ),
+  );
+}
+
+// --------------------------------- Damage ----------------------------------
+class DamageScreen extends StatefulWidget {
+  const DamageScreen({super.key});
+  @override
+  State<DamageScreen> createState() => _DamageScreenState();
+}
+
+class _DamageScreenState extends State<DamageScreen> {
+  int _tab = 0;
+  PeriodSelection _period = PeriodSelection(Period.all);
+  late Future<List<J>> _future;
+  static const _statuses = ['pending', 'approved', 'rejected'];
+
+  Future<List<J>> _load() async => asList(
+    await state.api.get(
+      '/damage${queryOf({'status': _statuses[_tab], ..._period.params, 'limit': '300'})}',
+    ),
+  );
+  void _reload() => setState(() => _future = _load());
+
+  @override
+  void initState() {
+    super.initState();
+    _future = _load();
+  }
+
+  Future<void> _setStatus(J row, String status) async {
+    final done = await runAction(
+      context,
+      () async =>
+          state.api.patch('/damage/${idOf(row)}/status', {'status': status}),
+      success: 'Damage ${titleCase(status)}',
+    );
+    if (done) _reload();
+  }
+
+  @override
+  Widget build(BuildContext context) => AkScaffold(
+    title: 'Damage List',
+    fab: FloatingActionButton.extended(
+      backgroundColor: red,
+      foregroundColor: Colors.white,
+      icon: const Icon(Icons.add),
+      label: const Text('Create Damage Report'),
+      onPressed: () async {
+        final r = await push<bool>(context, const DamageForm());
+        if (r == true) _reload();
+      },
+    ),
+    body: Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
+          child: Column(
+            children: [
+              ChipTabs(
+                labels: const ['Pending', 'Approved', 'Rejected'],
+                index: _tab,
+                onChanged: (i) {
+                  _tab = i;
+                  _reload();
+                },
+              ),
+              const SizedBox(height: 10),
+              PeriodFilter(
+                selection: _period,
+                onChanged: (p) {
+                  _period = p;
+                  _reload();
+                },
+              ),
+            ],
+          ),
+        ),
+        Expanded(
+          child: AsyncView<List<J>>(
+            future: _future,
+            onRetry: _reload,
+            builder: (rows) {
+              final totalValue = rows.fold<double>(
+                0,
+                (a, r) => a + dOf(r['value']),
+              );
+              final reasons = <String, int>{};
+              for (final r in rows) {
+                final reason = sOf(r['reason'], 'Other');
+                reasons[reason] = (reasons[reason] ?? 0) + 1;
+              }
+              final mostCommon = reasons.entries.isEmpty
+                  ? '—'
+                  : (reasons.entries.toList()
+                          ..sort((a, b) => b.value.compareTo(a.value)))
+                        .first
+                        .key;
+              return ListView(
+                padding: const EdgeInsets.fromLTRB(16, 4, 16, 90),
+                children: [
+                  const SectionTitle('Dashboard Summary'),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: StatMini(
+                          label: '${titleCase(_statuses[_tab])} Reports',
+                          value: '${rows.length}',
+                          icon: Icons.report_problem_outlined,
+                          color: red,
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: StatMini(
+                          label: 'Damage Value',
+                          value: money(totalValue),
+                          icon: Icons.money_off_outlined,
+                          color: amber,
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  StatMini(
+                    label: 'Most Common Reason',
+                    value: mostCommon,
+                    icon: Icons.info_outline,
+                    color: purple,
+                  ),
+                  const SizedBox(height: 14),
+                  if (rows.isEmpty)
+                    const SizedBox(
+                      height: 220,
+                      child: EmptyView(
+                        message: 'No damage reports here.',
+                        icon: Icons.report_problem_outlined,
+                      ),
+                    ),
+                  for (final r in rows)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 10),
+                      child: RowCard(
+                        title: sOf(r['productName'], 'Product'),
+                        subtitle:
+                            'Qty ${qtyFmt(dOf(r['qty']))} • ${sOf(r['reason'])} • ${dateFmt(r['date'])}${sOf(r['note']).isEmpty ? '' : '\n${sOf(r['note'])}'}',
+                        trailing: money(dOf(r['value'])),
+                        trailingSub: titleCase(sOf(r['status'], 'pending')),
+                        trailingColor: red,
+                        leading: const IconBadge(
+                          icon: Icons.broken_image_outlined,
+                          color: red,
+                        ),
+                        onTap: () => detailSheet(
+                          context,
+                          title: sOf(r['productName'], 'Damage'),
+                          rows: [
+                            ('Quantity', qtyFmt(dOf(r['qty']))),
+                            ('Value', money(dOf(r['value']))),
+                            ('Reason', sOf(r['reason'], '—')),
+                            ('Status', titleCase(sOf(r['status'], 'pending'))),
+                            ('Date', dateFmt(r['date'])),
+                            if (sOf(r['note']).isNotEmpty)
+                              ('Note', sOf(r['note'])),
+                          ],
+                          actions: [
+                            if (sOf(r['status']) != 'approved')
+                              FilledButton.icon(
+                                style: FilledButton.styleFrom(
+                                  backgroundColor: green,
+                                ),
+                                onPressed: () {
+                                  Navigator.pop(context);
+                                  _setStatus(r, 'approved');
+                                },
+                                icon: const Icon(Icons.check),
+                                label: const Text('Approve (deduct stock)'),
+                              ),
+                            if (sOf(r['status']) != 'rejected')
+                              OutlinedButton.icon(
+                                onPressed: () {
+                                  Navigator.pop(context);
+                                  _setStatus(r, 'rejected');
+                                },
+                                icon: const Icon(Icons.close, color: red),
+                                label: const Text(
+                                  'Reject',
+                                  style: TextStyle(color: red),
+                                ),
+                              ),
+                            if (sOf(r['status']) != 'pending')
+                              OutlinedButton(
+                                onPressed: () {
+                                  Navigator.pop(context);
+                                  _setStatus(r, 'pending');
+                                },
+                                child: const Text('Back to Pending'),
+                              ),
+                          ],
+                        ),
+                      ),
+                    ),
+                ],
+              );
+            },
+          ),
+        ),
+      ],
+    ),
+  );
+}
+
+class DamageForm extends StatefulWidget {
+  const DamageForm({super.key});
+  @override
+  State<DamageForm> createState() => _DamageFormState();
+}
+
+class _DamageFormState extends State<DamageForm> {
+  final _formKey = GlobalKey<FormState>();
+  final _qty = TextEditingController();
+  final _reason = TextEditingController();
+  final _note = TextEditingController();
+  J? _product;
+  String? _warehouseId = '';
+  List<(String, String)> _warehouses = [('', 'InHouse')];
+  String _photoUrl = '';
+  bool _saving = false;
+
+  @override
+  void initState() {
+    super.initState();
+    warehouseOptions().then((w) {
+      if (mounted) setState(() => _warehouses = w);
+    });
+  }
+
+  Future<void> _save() async {
+    if (!(_formKey.currentState?.validate() ?? false)) return;
+    if (_product == null) {
+      snack(context, 'Select a product', error: true);
+      return;
+    }
+    final qty = double.tryParse(_qty.text.trim()) ?? 0;
+    if (qty <= 0) {
+      snack(context, 'Enter a valid quantity', error: true);
+      return;
+    }
+    setState(() => _saving = true);
+    final ok = await runAction(context, () async {
+      await state.api.post('/damage', {
+        'productId': idOf(_product!),
+        'qty': qty,
+        if (_warehouseId != null && _warehouseId!.isNotEmpty)
+          'warehouseId': _warehouseId,
+        'reason': _reason.text.trim(),
+        'note': _note.text.trim(),
+        'photoUrl': _photoUrl,
+      });
+    }, success: 'Damage report created (pending approval)');
+    if (mounted) setState(() => _saving = false);
+    if (ok && mounted) Navigator.pop(context, true);
+  }
+
+  @override
+  Widget build(BuildContext context) => FormScaffold(
+    title: 'Create Damage Report',
+    formKey: _formKey,
+    saving: _saving,
+    onSave: _save,
+    children: [
+      const FieldLabel('Select Product', required: true),
+      OutlinedButton.icon(
+        onPressed: () async {
+          final p = await chooseProduct(context, title: 'Select Product');
+          if (p != null) setState(() => _product = p);
+        },
+        icon: const Icon(Icons.inventory_2_outlined),
+        label: Text(
+          _product == null
+              ? 'Select Product'
+              : '${sOf(_product!['name'])} • Stock ${qtyFmt(dOf(_product!['stockQuantity']), weight: isWeightProduct(_product!))}',
+        ),
+      ),
+      const SizedBox(height: 14),
+      numField(
+        _qty,
+        _product != null && isWeightProduct(_product!) ? 'Qty (KG)' : 'Qty',
+        required: true,
+        hint: 'e.g. 0.5',
+      ),
+      DropField<String>(
+        label: 'Warehouse',
+        value: _warehouseId ?? '',
+        items: dropItems(_warehouses),
+        onChanged: (v) => setState(() => _warehouseId = v),
+      ),
+      akField(
+        _reason,
+        'Reason',
+        required: true,
+        hint: 'e.g. Water damage, Broken',
+      ),
+      PhotoPlaceholder(
+        label: 'Damage Photo (Optional)',
+        url: _photoUrl,
+        height: 90,
+        onChanged: (v) => setState(() => _photoUrl = v),
+      ),
+      akField(_note, 'Note (Optional)', maxLines: 2),
+    ],
+  );
+}
+
+// --------------------------- Stock adjustment ------------------------------
+class StockAdjustmentScreen extends StatefulWidget {
+  const StockAdjustmentScreen({super.key});
+  @override
+  State<StockAdjustmentScreen> createState() => _StockAdjustmentScreenState();
+}
+
+class _StockAdjustmentScreenState extends State<StockAdjustmentScreen> {
+  int _filter = 0; // all, in, out
+  late Future<List<J>> _future;
+  Future<List<J>> _load() async =>
+      asList(await state.api.get('/stock/adjustments?limit=300'));
+  void _reload() => setState(() => _future = _load());
+
+  @override
+  void initState() {
+    super.initState();
+    _future = _load();
+  }
+
+  @override
+  Widget build(BuildContext context) => AkScaffold(
+    title: 'Stock Adjustment',
+    actions: [
+      IconButton(
+        icon: const Icon(Icons.print_outlined),
+        tooltip: 'Copy adjustment summary',
+        onPressed: () async {
+          final rows = await _future;
+          final lines = [
+            'Date,Product,Type,Qty,Reason',
+            for (final r in rows)
+              '${dateFmt(r['date'])},${sOf(r['productName'])},${sOf(r['direction'])},${dOf(r['quantity'])},${sOf(r['reason'])}',
+          ];
+          if (context.mounted) {
+            copyText(context, lines.join('\n'), 'Adjustment summary CSV');
+          }
+        },
+      ),
+    ],
+    fab: FloatingActionButton.extended(
+      backgroundColor: primary,
+      foregroundColor: Colors.white,
+      icon: const Icon(Icons.add),
+      label: const Text('New Adjustment'),
+      onPressed: () async {
+        final r = await push<bool>(context, const StockAdjustmentForm());
+        if (r == true) _reload();
+      },
+    ),
+    body: AsyncView<List<J>>(
+      future: _future,
+      onRetry: _reload,
+      builder: (rows) {
+        final inQty = rows
+            .where((r) => sOf(r['direction']) == 'in')
+            .fold<double>(0, (a, r) => a + dOf(r['quantity']));
+        final outQty = rows
+            .where((r) => sOf(r['direction']) == 'out')
+            .fold<double>(0, (a, r) => a + dOf(r['quantity']));
+        final filtered = switch (_filter) {
+          1 => rows.where((r) => sOf(r['direction']) == 'in').toList(),
+          2 => rows.where((r) => sOf(r['direction']) == 'out').toList(),
+          _ => rows,
+        };
+        return ListView(
+          padding: const EdgeInsets.fromLTRB(16, 14, 16, 90),
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: StatMini(
+                    label: 'Stock IN',
+                    value: qtyFmt(inQty),
+                    icon: Icons.south_west,
+                    color: green,
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: StatMini(
+                    label: 'Stock Out',
+                    value: qtyFmt(outQty),
+                    icon: Icons.north_east,
+                    color: red,
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: StatMini(
+                    label: 'Net Change',
+                    value: qtyFmt(inQty - outQty),
+                    icon: Icons.swap_vert,
+                    color: purple,
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 14),
+            ChipTabs(
+              labels: const ['All Type', 'Stock In', 'Stock Out'],
+              index: _filter,
+              onChanged: (i) => setState(() => _filter = i),
+            ),
+            const SizedBox(height: 12),
+            if (filtered.isEmpty)
+              const SizedBox(
+                height: 220,
+                child: EmptyView(
+                  message: 'No stock adjustments yet.',
+                  icon: Icons.tune_outlined,
+                ),
+              ),
+            for (final r in filtered)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 10),
+                child: RowCard(
+                  title: sOf(r['productName'], 'Product'),
+                  subtitle:
+                      '${dateFmt(r['date'])} • ${sOf(r['reason'])}${sOf(r['note']).isEmpty ? '' : ' • ${sOf(r['note'])}'}',
+                  trailing:
+                      '${sOf(r['direction']) == 'in' ? '+' : '-'} ${qtyFmt(dOf(r['quantity']))}',
+                  trailingSub: sOf(r['direction']) == 'in'
+                      ? 'Stock In'
+                      : 'Stock Out',
+                  trailingColor: sOf(r['direction']) == 'in' ? green : red,
+                  leading: IconBadge(
+                    icon: sOf(r['direction']) == 'in'
+                        ? Icons.south_west
+                        : Icons.north_east,
+                    color: sOf(r['direction']) == 'in' ? green : red,
+                  ),
+                ),
+              ),
+          ],
+        );
+      },
+    ),
+  );
+}
+
+class StockAdjustmentForm extends StatefulWidget {
+  const StockAdjustmentForm({super.key});
+  @override
+  State<StockAdjustmentForm> createState() => _StockAdjustmentFormState();
+}
+
+class _StockAdjustmentFormState extends State<StockAdjustmentForm> {
+  final _formKey = GlobalKey<FormState>();
+  final _qty = TextEditingController();
+  final _reason = TextEditingController();
+  final _note = TextEditingController();
+  J? _product;
+  String _direction = 'in';
+  String? _warehouseId = '';
+  List<(String, String)> _warehouses = [('', 'InHouse')];
+  bool _saving = false;
+
+  @override
+  void initState() {
+    super.initState();
+    warehouseOptions().then((w) {
+      if (mounted) setState(() => _warehouses = w);
+    });
+  }
+
+  Future<void> _save() async {
+    if (!(_formKey.currentState?.validate() ?? false)) return;
+    if (_product == null) {
+      snack(context, 'Select a product', error: true);
+      return;
+    }
+    final qty = double.tryParse(_qty.text.trim()) ?? 0;
+    if (qty <= 0) {
+      snack(context, 'Enter a valid quantity', error: true);
+      return;
+    }
+    setState(() => _saving = true);
+    final ok = await runAction(context, () async {
+      await state.api.post('/stock/adjustments', {
+        'productId': idOf(_product!),
+        'quantity': qty,
+        'direction': _direction,
+        if (_warehouseId != null && _warehouseId!.isNotEmpty)
+          'warehouseId': _warehouseId,
+        'reason': _reason.text.trim(),
+        'note': _note.text.trim(),
+      });
+    }, success: 'Stock adjusted');
+    if (mounted) setState(() => _saving = false);
+    if (ok && mounted) Navigator.pop(context, true);
+  }
+
+  @override
+  Widget build(BuildContext context) => FormScaffold(
+    title: 'New Adjustment',
+    formKey: _formKey,
+    saving: _saving,
+    onSave: _save,
+    children: [
+      const FieldLabel('Select Product', required: true),
+      OutlinedButton.icon(
+        onPressed: () async {
+          final p = await chooseProduct(context, title: 'Select Product');
+          if (p != null) setState(() => _product = p);
+        },
+        icon: const Icon(Icons.inventory_2_outlined),
+        label: Text(
+          _product == null
+              ? 'Select Product'
+              : '${sOf(_product!['name'])} • Stock ${qtyFmt(dOf(_product!['stockQuantity']), weight: isWeightProduct(_product!))}',
+        ),
+      ),
+      const SizedBox(height: 14),
+      const FieldLabel('Adjustment Type', required: true),
+      SegmentedButton<String>(
+        segments: const [
+          ButtonSegment(
+            value: 'in',
+            label: Text('Stock In'),
+            icon: Icon(Icons.south_west),
+          ),
+          ButtonSegment(
+            value: 'out',
+            label: Text('Stock Out'),
+            icon: Icon(Icons.north_east),
+          ),
+        ],
+        selected: {_direction},
+        onSelectionChanged: (s) => setState(() => _direction = s.first),
+      ),
+      const SizedBox(height: 16),
+      numField(
+        _qty,
+        _product != null && isWeightProduct(_product!) ? 'Qty (KG)' : 'Qty',
+        required: true,
+        hint: 'e.g. 2.5',
+      ),
+      DropField<String>(
+        label: 'Warehouse',
+        value: _warehouseId ?? '',
+        items: dropItems(_warehouses),
+        onChanged: (v) => setState(() => _warehouseId = v),
+      ),
+      akField(
+        _reason,
+        'Reason',
+        required: true,
+        hint: 'e.g. Opening stock, Correction',
+      ),
+      akField(_note, 'Note (Optional)', maxLines: 2),
+    ],
+  );
+}
+
+// ----------------------------- Stock transfer ------------------------------
+class StockTransferScreen extends StatelessWidget {
+  const StockTransferScreen({super.key});
+  @override
+  Widget build(BuildContext context) => CrudList(
+    title: 'Stock Transfer',
+    path: '/stock/transfers',
+    icon: Icons.swap_horiz_outlined,
+    searchHint: 'Search transfers',
+    emptyMessage: 'No stock transfers yet.',
+    fabLabel: 'Create Transfer',
+    canDelete: false,
+    tileTitle: (r) => sOf(r['productName'], 'Product'),
+    tileSubtitle: (r) =>
+        '${dateFmt(r['date'])} • ${titleCase(sOf(r['fromType']))} → ${titleCase(sOf(r['toType']))}${sOf(r['note']).isEmpty ? '' : ' • ${sOf(r['note'])}'}',
+    tileTrailing: (r) => qtyFmt(dOf(r['qty'])),
+    tileTrailingSub: (r) => 'Transferred',
+    formBuilder: (_) => const StockTransferForm(),
+    onTap: (r, _) => detailSheet(
+      context,
+      title: sOf(r['productName'], 'Transfer'),
+      rows: [
+        ('Quantity', qtyFmt(dOf(r['qty']))),
+        ('From', titleCase(sOf(r['fromType']))),
+        ('To', titleCase(sOf(r['toType']))),
+        ('Date', dateFmt(r['date'])),
+        if (sOf(r['note']).isNotEmpty) ('Note', sOf(r['note'])),
+      ],
+    ),
+  );
+}
+
+class _TransferLine {
+  J? product;
+  final qty = TextEditingController();
+}
+
+class StockTransferForm extends StatefulWidget {
+  const StockTransferForm({super.key});
+  @override
+  State<StockTransferForm> createState() => _StockTransferFormState();
+}
+
+class _StockTransferFormState extends State<StockTransferForm> {
+  final _note = TextEditingController();
+  DateTime _date = DateTime.now();
+  bool _otherBusiness = false;
+  List<(String, String)> _locations = [];
+  String? _from;
+  String? _to;
+  final _lines = <_TransferLine>[_TransferLine()];
+  bool _saving = false;
+
+  @override
+  void initState() {
+    super.initState();
+    locationOptions().then((l) {
+      if (mounted) {
+        setState(() {
+          _locations = l;
+          if (l.isNotEmpty) _from = l.first.$1;
+          if (l.length > 1) _to = l[1].$1;
+        });
+      }
+    });
+  }
+
+  (String, String) _split(String v) {
+    final parts = v.split(':');
+    return (parts[0], parts.length > 1 ? parts[1] : '');
+  }
+
+  Future<void> _save() async {
+    if (_from == null || _to == null) {
+      snack(context, 'Select from and to warehouse', error: true);
+      return;
+    }
+    if (_from == _to) {
+      snack(context, 'Source and destination are the same', error: true);
+      return;
+    }
+    final valid = _lines
+        .where(
+          (l) =>
+              l.product != null &&
+              (double.tryParse(l.qty.text.trim()) ?? 0) > 0,
+        )
+        .toList();
+    if (valid.isEmpty) {
+      snack(context, 'Add at least one product with quantity', error: true);
+      return;
+    }
+    setState(() => _saving = true);
+    final (fromType, fromId) = _split(_from!);
+    final (toType, toId) = _split(_to!);
+    final ok = await runAction(context, () async {
+      for (final l in valid) {
+        await state.api.post('/stock/transfers', {
+          'productId': idOf(l.product!),
+          'fromType': fromType,
+          'fromId': fromId,
+          'toType': toType,
+          'toId': toId,
+          'qty': double.parse(l.qty.text.trim()),
+          'note': _note.text.trim(),
+          'date': isoDate(_date),
+        });
+      }
+    }, success: 'Stock transferred');
+    if (mounted) setState(() => _saving = false);
+    if (ok && mounted) Navigator.pop(context, true);
+  }
+
+  @override
+  Widget build(BuildContext context) => FormScaffold(
+    title: 'Create Stock Transfer',
+    saving: _saving,
+    saveLabel: 'Confirm Transfer',
+    onSave: _save,
+    children: [
+      DateField(
+        label: 'Date',
+        value: _date,
+        onChanged: (d) => setState(() => _date = d ?? _date),
+      ),
+      SwitchRow(
+        label: 'Transfer to another business',
+        subtitle:
+            'Inter-business transfer is not available yet — transfers stay inside this business.',
+        value: _otherBusiness,
+        onChanged: (v) {
+          if (v) {
+            snack(
+              context,
+              'Transfer to another business is not available yet.',
+            );
+          }
+          setState(() => _otherBusiness = false);
+        },
+      ),
+      DropField<String>(
+        label: 'From Warehouse',
+        required: true,
+        value: _from,
+        hint: 'Select source',
+        items: dropItems(_locations),
+        onChanged: (v) => setState(() => _from = v),
+      ),
+      DropField<String>(
+        label: 'To Warehouse',
+        required: true,
+        value: _to,
+        hint: 'Select destination',
+        items: dropItems(_locations),
+        onChanged: (v) => setState(() => _to = v),
+      ),
+      const SectionTitle('Add Products from Source'),
+      for (var i = 0; i < _lines.length; i++) ...[
+        Row(
+          children: [
+            Expanded(
+              flex: 3,
+              child: OutlinedButton.icon(
+                onPressed: () async {
+                  final p = await chooseProduct(
+                    context,
+                    title: 'Select Product',
+                  );
+                  if (p != null) setState(() => _lines[i].product = p);
+                },
+                icon: const Icon(Icons.inventory_2_outlined),
+                label: Text(
+                  _lines[i].product == null
+                      ? 'Select Product'
+                      : sOf(_lines[i].product!['name']),
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              flex: 2,
+              child: numField(
+                _lines[i].qty,
+                _lines[i].product != null && isWeightProduct(_lines[i].product!)
+                    ? 'Qty (KG)'
+                    : 'Qty',
+                required: true,
+              ),
+            ),
+            if (_lines.length > 1)
+              IconButton(
+                icon: const Icon(Icons.remove_circle_outline, color: red),
+                onPressed: () => setState(() => _lines.removeAt(i)),
+              ),
+          ],
+        ),
+      ],
+      OutlinedButton.icon(
+        onPressed: () => setState(() => _lines.add(_TransferLine())),
+        icon: const Icon(Icons.add),
+        label: const Text('Add Product'),
+      ),
+      const SizedBox(height: 14),
+      akField(_note, 'Note (Optional)', maxLines: 2),
+    ],
+  );
+}
+
+// ------------------------------- Tax rates ---------------------------------
+class TaxRatesScreen extends StatefulWidget {
+  const TaxRatesScreen({super.key});
+  @override
+  State<TaxRatesScreen> createState() => _TaxRatesScreenState();
+}
+
+class _TaxRatesScreenState extends State<TaxRatesScreen> {
+  int _tab = 0;
+  @override
+  Widget build(BuildContext context) => AkScaffold(
+    title: 'Tax Rates',
+    body: Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
+          child: ChipTabs(
+            labels: const ['Tax Rates', 'Tax Groups'],
+            index: _tab,
+            onChanged: (i) => setState(() => _tab = i),
+          ),
+        ),
+        Expanded(
+          child: _tab == 0
+              ? CrudList(
+                  embedded: true,
+                  title: 'Tax Rates',
+                  path: '/tax-rates',
+                  icon: Icons.percent_outlined,
+                  searchHint: 'Search tax rates',
+                  emptyMessage:
+                      'No tax rates available. Please add tax rates first.',
+                  fabLabel: 'Add Tax Rate',
+                  tileTitle: (r) => sOf(r['name'], 'Tax'),
+                  tileSubtitle: (r) => 'Tax Rate ${dOf(r['ratePercent'])}%',
+                  tileTrailing: (r) => '${dOf(r['ratePercent'])}%',
+                  formBuilder: (existing) => GenericForm(
+                    title: existing != null ? 'Edit Tax Rate' : 'Add Tax Rate',
+                    path: '/tax-rates',
+                    existing: existing,
+                    specs: const [
+                      FSpec(
+                        'name',
+                        'Tax Rate Name',
+                        required: true,
+                        hint: 'e.g. GST, Sales Tax',
+                      ),
+                      FSpec(
+                        'ratePercent',
+                        'Tax Rate %',
+                        type: 'num',
+                        required: true,
+                        hint: 'e.g. 18',
+                      ),
+                    ],
+                  ),
+                )
+              : CrudList(
+                  embedded: true,
+                  title: 'Tax Groups',
+                  path: '/tax-groups',
+                  icon: Icons.group_work_outlined,
+                  searchHint: 'Search tax groups',
+                  emptyMessage:
+                      'No tax groups yet. Add a group to combine tax rates.',
+                  fabLabel: 'Add Tax Group',
+                  tileTitle: (r) => sOf(r['name'], 'Group'),
+                  tileSubtitle: (r) =>
+                      'Total Tax Rate ${dOf(r['totalRatePercent'])}%',
+                  tileTrailing: (r) => '${dOf(r['totalRatePercent'])}%',
+                  formBuilder: (existing) => TaxGroupForm(existing: existing),
+                ),
+        ),
+      ],
+    ),
+  );
+}
+
+class TaxGroupForm extends StatefulWidget {
+  const TaxGroupForm({super.key, this.existing});
+  final J? existing;
+  @override
+  State<TaxGroupForm> createState() => _TaxGroupFormState();
+}
+
+class _TaxGroupFormState extends State<TaxGroupForm> {
+  final _name = TextEditingController();
+  List<J> _rates = [];
+  final _selected = <String>{};
+  bool _saving = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _name.text = sOf(widget.existing?['name']);
+    final ids = widget.existing?['taxRateIds'];
+    if (ids is List) _selected.addAll(ids.map((e) => '$e'));
+    state.api.listOrEmpty('/tax-rates').then((r) {
+      if (mounted) setState(() => _rates = r);
+    });
+  }
+
+  double get _total => _rates
+      .where((r) => _selected.contains(idOf(r)))
+      .fold<double>(0, (a, r) => a + dOf(r['ratePercent']));
+
+  Future<void> _save() async {
+    if (_name.text.trim().isEmpty) {
+      snack(context, 'Tax group name is required', error: true);
+      return;
+    }
+    if (_selected.isEmpty) {
+      snack(context, 'Please select at least one tax rate', error: true);
+      return;
+    }
+    setState(() => _saving = true);
+    final payload = {
+      'name': _name.text.trim(),
+      'taxRateIds': _selected.toList(),
+    };
+    final ok = await runAction(context, () async {
+      if (widget.existing != null) {
+        await state.api.patch('/tax-groups/${idOf(widget.existing!)}', payload);
+      } else {
+        await state.api.post('/tax-groups', payload);
+      }
+    }, success: 'Tax group saved');
+    if (mounted) setState(() => _saving = false);
+    if (ok && mounted) Navigator.pop(context, true);
+  }
+
+  @override
+  Widget build(BuildContext context) => FormScaffold(
+    title: widget.existing != null ? 'Edit Tax Group' : 'Add Tax Group',
+    saving: _saving,
+    onSave: _save,
+    children: [
+      akField(
+        _name,
+        'Tax Group Name',
+        required: true,
+        hint: 'e.g. Combined Tax',
+      ),
+      const FieldLabel('Select Tax Rates', required: true),
+      if (_rates.isEmpty)
+        const EmptyView(
+          message: 'No tax rates available. Please add tax rates first.',
+        ),
+      for (final r in _rates)
+        Card(
+          child: CheckboxListTile(
+            title: Text(sOf(r['name'])),
+            subtitle: Text('${dOf(r['ratePercent'])}%'),
+            value: _selected.contains(idOf(r)),
+            activeColor: primary,
+            onChanged: (v) => setState(() {
+              if (v == true) {
+                _selected.add(idOf(r));
+              } else {
+                _selected.remove(idOf(r));
+              }
+            }),
+          ),
+        ),
+      const SizedBox(height: 12),
+      SummaryRow(
+        'Total Tax Rate',
+        '${_total.toStringAsFixed(2)}%',
+        bold: true,
+        color: primary,
+      ),
+    ],
+  );
+}
+
+// --------------------------------- Barcode ---------------------------------
+class BarcodeScreen extends StatefulWidget {
+  const BarcodeScreen({super.key});
+  @override
+  State<BarcodeScreen> createState() => _BarcodeScreenState();
+}
+
+class _BarcodeScreenState extends State<BarcodeScreen> {
+  String _q = '';
+  Timer? _debounce;
+  late Future<List<J>> _future;
+  final _selected = <String>{};
+  String _preset = 'Standard';
+  bool _showBusiness = true;
+  bool _showName = true;
+  bool _showPrice = true;
+  bool _showCode = true;
+  int _copies = 1;
+
+  Future<List<J>> _load() async => asList(
+    await state.api.get(
+      '/barcode/labels${queryOf({'search': _q.isEmpty ? null : _q})}',
+    ),
+  );
+  void _reload() => setState(() => _future = _load());
+
+  @override
+  void initState() {
+    super.initState();
+    _future = _load();
+  }
+
+  void _applyPreset(String preset) {
+    setState(() {
+      _preset = preset;
+      switch (preset) {
+        case 'Minimal':
+          _showBusiness = false;
+          _showName = false;
+          _showPrice = false;
+          _showCode = true;
+        case 'Complete':
+          _showBusiness = true;
+          _showName = true;
+          _showPrice = true;
+          _showCode = true;
+        default:
+          _showBusiness = true;
+          _showName = true;
+          _showPrice = true;
+          _showCode = true;
+      }
+    });
+  }
+
+  Widget _label(J r) => Card(
+    child: Padding(
+      padding: const EdgeInsets.all(12),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (_showBusiness)
+            Text(
+              sOf(r['businessName'], state.businessName),
+              style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 12),
+            ),
+          if (_showName)
+            Text(
+              sOf(r['name']),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13),
+            ),
+          const SizedBox(height: 6),
+          BarcodeView(code: sOf(r['barcode'], sOf(r['code'])), height: 44),
+          if (_showPrice)
+            Text(
+              '${money(dOf(r['price']))}${bOf(r['sellByWeight']) ? ' / kg' : ''}',
+              style: const TextStyle(
+                fontWeight: FontWeight.w800,
+                color: primary,
+              ),
+            ),
+          if (_showCode && sOf(r['code']) != sOf(r['barcode']))
+            Text(
+              sOf(r['code']),
+              style: const TextStyle(color: muted, fontSize: 11),
+            ),
+        ],
+      ),
+    ),
+  );
+
+  @override
+  Widget build(BuildContext context) => AkScaffold(
+    title: 'Generate Barcode',
+    body: AsyncView<List<J>>(
+      future: _future,
+      onRetry: _reload,
+      builder: (rows) {
+        final chosen = rows
+            .where((r) => _selected.contains(sOf(r['productId'])))
+            .toList();
+        return ListView(
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
+          children: [
+            SearchField(
+              hint: 'Search Product',
+              onChanged: (v) {
+                _q = v;
+                _debounce?.cancel();
+                _debounce = Timer(const Duration(milliseconds: 350), _reload);
+              },
+              suffix: IconButton(
+                icon: const Icon(Icons.qr_code_scanner, color: primary),
+                onPressed: () async {
+                  final code = await scanBarcode(context);
+                  if (code != null) {
+                    setState(() => _q = code);
+                    _reload();
+                  }
+                },
+              ),
+            ),
+            const SectionTitle('Barcode Options'),
+            const FieldLabel('Presets'),
+            ChipTabs(
+              labels: const ['Minimal', 'Standard', 'Complete'],
+              index: ['Minimal', 'Standard', 'Complete'].indexOf(_preset),
+              onChanged: (i) =>
+                  _applyPreset(['Minimal', 'Standard', 'Complete'][i]),
+            ),
+            const SizedBox(height: 10),
+            Card(
+              child: Column(
+                children: [
+                  CheckboxListTile(
+                    title: const Text('Business / Site Name'),
+                    value: _showBusiness,
+                    activeColor: primary,
+                    onChanged: (v) =>
+                        setState(() => _showBusiness = v ?? false),
+                  ),
+                  CheckboxListTile(
+                    title: const Text('Product Name'),
+                    value: _showName,
+                    activeColor: primary,
+                    onChanged: (v) => setState(() => _showName = v ?? false),
+                  ),
+                  CheckboxListTile(
+                    title: const Text('Price'),
+                    value: _showPrice,
+                    activeColor: primary,
+                    onChanged: (v) => setState(() => _showPrice = v ?? false),
+                  ),
+                  CheckboxListTile(
+                    title: const Text('Code'),
+                    value: _showCode,
+                    activeColor: primary,
+                    onChanged: (v) => setState(() => _showCode = v ?? false),
+                  ),
+                  ListTile(
+                    title: const Text('Copies per label'),
+                    trailing: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        IconButton(
+                          icon: const Icon(Icons.remove_circle_outline),
+                          onPressed: () => setState(
+                            () => _copies = (_copies - 1).clamp(1, 100),
+                          ),
+                        ),
+                        Text(
+                          '$_copies',
+                          style: const TextStyle(fontWeight: FontWeight.w800),
+                        ),
+                        IconButton(
+                          icon: const Icon(Icons.add_circle_outline),
+                          onPressed: () => setState(
+                            () => _copies = (_copies + 1).clamp(1, 100),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SectionTitle('Select Products'),
+            if (rows.isEmpty)
+              const SizedBox(
+                height: 180,
+                child: EmptyView(
+                  message: 'No products found.',
+                  icon: Icons.qr_code_2,
+                ),
+              ),
+            for (final r in rows)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 10),
+                child: Card(
+                  child: CheckboxListTile(
+                    title: Text(
+                      sOf(r['name']),
+                      style: const TextStyle(fontWeight: FontWeight.w700),
+                    ),
+                    subtitle: Text(
+                      '${sOf(r['code'])} • ${money(dOf(r['price']))}${bOf(r['sellByWeight']) ? ' / kg' : ''}',
+                    ),
+                    value: _selected.contains(sOf(r['productId'])),
+                    activeColor: primary,
+                    onChanged: (v) => setState(() {
+                      if (v == true) {
+                        _selected.add(sOf(r['productId']));
+                      } else {
+                        _selected.remove(sOf(r['productId']));
+                      }
+                    }),
+                  ),
+                ),
+              ),
+            if (chosen.isNotEmpty) ...[
+              const SectionTitle('Label Preview'),
+              GridView.builder(
+                shrinkWrap: true,
+                physics: const NeverScrollableScrollPhysics(),
+                gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                  crossAxisCount: 2,
+                  mainAxisSpacing: 10,
+                  crossAxisSpacing: 10,
+                  childAspectRatio: 1.25,
+                ),
+                itemCount: chosen.length,
+                itemBuilder: (_, i) => _label(chosen[i]),
+              ),
+              const SizedBox(height: 8),
+              Text(
+                '${chosen.length} product(s) × $_copies copies = ${chosen.length * _copies} labels',
+                style: const TextStyle(color: muted),
+              ),
+            ],
+            const SizedBox(height: 16),
+            Row(
+              children: [
+                Expanded(
+                  child: OutlinedButton.icon(
+                    onPressed: () => setState(() {
+                      _selected.clear();
+                      _copies = 1;
+                      _applyPreset('Standard');
+                    }),
+                    icon: const Icon(Icons.restart_alt),
+                    label: const Text('Reset'),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  flex: 2,
+                  child: FilledButton.icon(
+                    onPressed: chosen.isEmpty
+                        ? null
+                        : () async {
+                            // Ensure codes exist server-side, then share label sheet.
+                            for (final r in chosen) {
+                              if (sOf(r['barcode']).isEmpty) {
+                                await state.api.post('/barcode/generate', {
+                                  'productId': sOf(r['productId']),
+                                });
+                              }
+                            }
+                            final lines = <String>[
+                              'AK Traders — Barcode Labels ($_preset, $_copies copies each)',
+                              for (final r in chosen) ...[
+                                if (_showBusiness)
+                                  sOf(r['businessName'], state.businessName),
+                                if (_showName) sOf(r['name']),
+                                'Code: ${sOf(r['barcode'], sOf(r['code']))}',
+                                if (_showPrice)
+                                  'Price: ${money(dOf(r['price']))}${bOf(r['sellByWeight']) ? ' / kg' : ''}',
+                                '---',
+                              ],
+                            ];
+                            if (context.mounted) {
+                              await copyText(
+                                context,
+                                lines.join('\n'),
+                                'Label sheet',
+                              );
+                              if (!context.mounted) return;
+                              await infoDialog(
+                                context,
+                                'Download PDF',
+                                'PDF label printing needs a connected printer setup. '
+                                    'The label sheet text has been copied — paste it anywhere to share or print. '
+                                    'Label preview above shows exactly what will print.',
+                              );
+                            }
+                          },
+                    icon: const Icon(Icons.picture_as_pdf_outlined),
+                    label: const Text('Download PDF'),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        );
+      },
+    ),
+  );
+}
+
+// ----------------------------- Product ledger ------------------------------
+class ProductLedgerScreen extends StatefulWidget {
+  const ProductLedgerScreen({super.key, required this.product});
+  final J product;
+  @override
+  State<ProductLedgerScreen> createState() => _ProductLedgerScreenState();
+}
+
+class _ProductLedgerScreenState extends State<ProductLedgerScreen> {
+  PeriodSelection _period = PeriodSelection(Period.all);
+  late Future<J> _future;
+  Future<J> _load() async => asMap(
+    unwrap(
+      await state.api.get(
+        '/products/${idOf(widget.product)}/ledger${queryOf(_period.params)}',
+      ),
+    ),
+  );
+  void _reload() => setState(() => _future = _load());
+
+  @override
+  void initState() {
+    super.initState();
+    _future = _load();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = widget.product;
+    final weight = isWeightProduct(p);
+    return AkScaffold(
+      title: sOf(p['name'], 'Product Ledger'),
+      body: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
+            child: PeriodFilter(
+              selection: _period,
+              onChanged: (sel) {
+                _period = sel;
+                _reload();
+              },
+            ),
+          ),
+          Expanded(
+            child: AsyncView<J>(
+              future: _future,
+              onRetry: _reload,
+              builder: (data) {
+                final entries = asList(data['entries']);
+                var running = 0.0;
+                final withBalance = <(J, double)>[];
+                for (final e in entries) {
+                  running += dOf(e['quantityDelta']);
+                  withBalance.add((e, running));
+                }
+                return ListView(
+                  padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
+                          child: StatMini(
+                            label: 'Current Stock',
+                            value: qtyFmt(
+                              dOf(data['quantity']),
+                              weight: weight,
+                            ),
+                            icon: Icons.inventory_2_outlined,
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: StatMini(
+                            label: 'Total In',
+                            value: qtyFmt(dOf(data['totalIn']), weight: weight),
+                            icon: Icons.south_west,
+                            color: green,
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: StatMini(
+                            label: 'Total Out',
+                            value: qtyFmt(
+                              dOf(data['totalOut']),
+                              weight: weight,
+                            ),
+                            icon: Icons.north_east,
+                            color: red,
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SectionTitle('Stock History'),
+                    if (withBalance.isEmpty)
+                      const SizedBox(
+                        height: 200,
+                        child: EmptyView(
+                          message: 'No stock movements yet.',
+                          icon: Icons.receipt_long_outlined,
+                        ),
+                      ),
+                    for (final (e, bal) in withBalance.reversed)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 10),
+                        child: RowCard(
+                          title: titleCase(sOf(e['type'], 'Movement')),
+                          subtitle:
+                              '${dateFmt(e['createdAt'])}${sOf(e['reason']).isEmpty ? '' : ' • ${sOf(e['reason'])}'} • Balance ${qtyFmt(bal, weight: weight)}',
+                          trailing:
+                              '${dOf(e['quantityDelta']) >= 0 ? '+' : '-'} ${qtyFmt(dOf(e['quantityDelta']).abs(), weight: weight)}',
+                          trailingColor: dOf(e['quantityDelta']) >= 0
+                              ? green
+                              : red,
+                          leading: IconBadge(
+                            icon: dOf(e['quantityDelta']) >= 0
+                                ? Icons.south_west
+                                : Icons.north_east,
+                            color: dOf(e['quantityDelta']) >= 0 ? green : red,
+                          ),
+                        ),
+                      ),
+                  ],
+                );
+              },
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+// --------------------- Categories / Brands / Units -------------------------
+class CategoriesScreen extends StatelessWidget {
+  const CategoriesScreen({super.key});
+  @override
+  Widget build(BuildContext context) => CrudList(
+    title: 'Categories',
+    path: '/categories',
+    icon: Icons.category_outlined,
+    searchHint: 'Search categories',
+    emptyMessage:
+        'No Categories Found.\nClick the button below to add a category.',
+    fabLabel: 'Add Category',
+    tileTitle: (r) => sOf(r['name'], 'Category'),
+    tileSubtitle: (r) =>
+        sOf(r['parentId']).isEmpty ? 'Main category' : 'Sub-category',
+    formBuilder: (existing) => GenericForm(
+      title: existing != null ? 'Edit Category' : 'Add Category',
+      path: '/categories',
+      existing: existing,
+      specs: [
+        const FSpec('name', 'Category Name', required: true),
+        FSpec(
+          'parentId',
+          'Parent Category (for sub-category)',
+          type: 'dropdown',
+          hint: 'None — main category',
+          optionsLoader: () async {
+            final rows = await state.api.listOrEmpty('/categories');
+            return [for (final r in rows) (idOf(r), sOf(r['name']))];
+          },
+        ),
+        const FSpec('description', 'Description', type: 'textarea'),
+      ],
+    ),
+  );
+}
+
+class BrandsScreen extends StatelessWidget {
+  const BrandsScreen({super.key});
+  @override
+  Widget build(BuildContext context) => CrudList(
+    title: 'Brands',
+    path: '/brands',
+    icon: Icons.branding_watermark_outlined,
+    searchHint: 'Search brands',
+    emptyMessage:
+        'No Brands Found.\nClick the add button to create your first brand.',
+    fabLabel: 'Add Brand',
+    tileTitle: (r) => sOf(r['name'], 'Brand'),
+    tileSubtitle: (r) => sOf(r['description']),
+    formBuilder: (existing) => GenericForm(
+      title: existing != null ? 'Edit Brand' : 'Add Brand',
+      path: '/brands',
+      existing: existing,
+      specs: const [
+        FSpec('name', 'Brand Name', required: true),
+        FSpec('description', 'Description', type: 'textarea'),
+      ],
+    ),
+  );
+}
+
+class UnitsScreen extends StatelessWidget {
+  const UnitsScreen({super.key});
+  @override
+  Widget build(BuildContext context) => CrudList(
+    title: 'Units',
+    path: '/units',
+    icon: Icons.straighten_outlined,
+    searchHint: 'Search units',
+    emptyMessage: 'No units found. Add KG, Gram, Pieces etc.',
+    fabLabel: 'Add Unit',
+    tileTitle: (r) => sOf(r['name'], 'Unit'),
+    tileSubtitle: (r) =>
+        '${sOf(r['shortName'])}${bOf(r['isWeight']) ? ' • Weight unit' : ''}${dOf(r['conversionFactor']) > 0 ? ' • Factor ${dOf(r['conversionFactor'])}' : ''}',
+    formBuilder: (existing) => GenericForm(
+      title: existing != null ? 'Edit Unit' : 'Add Unit',
+      path: '/units',
+      existing: existing,
+      specs: const [
+        FSpec(
+          'name',
+          'Unit Name',
+          required: true,
+          hint: 'e.g. Kilogram, Gram, Box',
+        ),
+        FSpec('shortName', 'Short Name', hint: 'e.g. kg, g, pcs'),
+        FSpec('isWeight', 'Weight unit (KG based)', type: 'switch'),
+        FSpec(
+          'conversionFactor',
+          'Conversion Factor (of base unit, e.g. Gram = 0.001 of KG)',
+          type: 'num',
+        ),
+      ],
+    ),
+  );
+}
+
+// --------------------------- Import / Export -------------------------------
+class ImportProductsScreen extends StatefulWidget {
+  const ImportProductsScreen({super.key});
+  @override
+  State<ImportProductsScreen> createState() => _ImportProductsScreenState();
+}
+
+class _ImportProductsScreenState extends State<ImportProductsScreen> {
+  final _csv = TextEditingController();
+  bool _busy = false;
+  String _result = '';
+
+  Future<void> _import() async {
+    final lines = _csv.text
+        .trim()
+        .split('\n')
+        .where((l) => l.trim().isNotEmpty)
+        .toList();
     if (lines.length < 2) {
-      if (mounted) snack(context, 'No data rows found.', error: true);
+      snack(
+        context,
+        'Paste CSV with a header row and at least one product row.',
+        error: true,
+      );
       return;
     }
     final headers = lines.first.split(',').map((h) => h.trim()).toList();
     final rows = <J>[];
     for (final line in lines.skip(1)) {
-      if (line.trim().isEmpty) continue;
       final cells = line.split(',');
       final row = <String, dynamic>{};
       for (var i = 0; i < headers.length && i < cells.length; i++) {
-        final v = cells[i].trim();
-        row[headers[i]] = switch (headers[i]) {
-          'salePrice' ||
-          'costPrice' ||
-          'openingStock' => double.tryParse(v) ?? 0,
-          'sellByWeight' => v.toLowerCase() == 'true' || v == '1',
-          _ => v,
-        };
+        final key = headers[i];
+        final val = cells[i].trim();
+        row[key] =
+            double.tryParse(val) ??
+            (val == 'true' ? true : (val == 'false' ? false : val));
       }
-      if (sOf(row['name']).isNotEmpty) rows.add(row);
+      rows.add(row);
     }
-    try {
-      // Attach default store for opening stock when available.
-      try {
-        final stores = asList(unwrap(await state.api.get('/stores')));
-        final def =
-            stores.where((s) => bOf(s['isDefault'])).firstOrNull ??
-            (stores.isEmpty ? null : stores.first);
-        if (def != null) {
-          for (final r in rows) {
-            r['storeId'] = idOf(def);
-          }
-        }
-      } catch (_) {}
-      await state.api.post('/products/import', {'rows': rows});
-      if (mounted) snack(context, 'Imported ${rows.length} product(s)');
-      _reload();
-    } catch (e) {
-      if (mounted) snack(context, '$e', error: true);
-    }
-  }
-
-  Future<void> _exportCsv() async {
-    try {
-      final res = await state.api.get('/products/export');
-      final rows = asList(unwrap(res));
-      final buf = StringBuffer(
-        'name,sku,barcode,salePrice,costPrice,sellByWeight,lowStockThreshold\n',
-      );
-      for (final p in rows) {
-        String esc(dynamic v) => '"${sOf(v).replaceAll('"', '""')}"';
-        buf.writeln(
-          [
-            esc(p['name']),
-            esc(p['sku']),
-            esc(p['barcode']),
-            dOf(p['salePrice']),
-            dOf(p['costPrice']),
-            bOf(p['sellByWeight']),
-            dOf(p['lowStockThreshold']),
-          ].join(','),
-        );
-      }
-      if (!mounted) return;
-      await showDialog<void>(
-        context: context,
-        builder: (_) => AlertDialog(
-          title: const Text('Export Products (CSV)'),
-          content: SizedBox(
-            width: 520,
-            child: SelectableText(
-              buf.toString(),
-              style: const TextStyle(fontFamily: 'monospace', fontSize: 11),
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context),
-              child: const Text('Close'),
-            ),
-            FilledButton.icon(
-              onPressed: () => copyText(context, buf.toString(), 'CSV'),
-              icon: const Icon(Icons.copy),
-              label: const Text('Copy CSV'),
-            ),
-          ],
-        ),
-      );
-    } catch (e) {
-      if (mounted) snack(context, '$e', error: true);
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      body: Column(
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(12, 12, 12, 4),
-            child: Row(
-              children: [
-                Expanded(
-                  child: TextField(
-                    controller: _search,
-                    decoration: InputDecoration(
-                      hintText: '${tr('search')} products…',
-                      prefixIcon: const Icon(Icons.search),
-                    ),
-                    onChanged: (_) => _reload(),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                FilterChip(
-                  label: Text(tr('lowStock')),
-                  selected: _lowOnly,
-                  onSelected: (v) {
-                    _lowOnly = v;
-                    _reload();
-                  },
-                ),
-                PopupMenuButton<String>(
-                  icon: const Icon(Icons.more_vert),
-                  onSelected: (v) =>
-                      v == 'import' ? _importCsv() : _exportCsv(),
-                  itemBuilder: (_) => const [
-                    PopupMenuItem(value: 'import', child: Text('Import CSV')),
-                    PopupMenuItem(value: 'export', child: Text('Export CSV')),
-                  ],
-                ),
-              ],
-            ),
-          ),
-          Expanded(
-            child: AsyncView<List<J>>(
-              future: _future,
-              onRetry: _reload,
-              isEmpty: (d) => d.isEmpty,
-              emptyMessage: 'No products yet. Tap + to add one.',
-              builder: (products) => ListView.builder(
-                padding: const EdgeInsets.only(bottom: 90),
-                itemCount: products.length,
-                itemBuilder: (_, i) {
-                  final p = products[i];
-                  final w = bOf(p['sellByWeight']);
-                  final stock =
-                      p['stock'] ?? p['quantity'] ?? p['currentStock'];
-                  return Card(
-                    child: ListTile(
-                      leading: CircleAvatar(
-                        backgroundColor: accent.withValues(alpha: 0.12),
-                        child: Icon(
-                          w ? Icons.scale : Icons.inventory_2_outlined,
-                          color: accent,
-                        ),
-                      ),
-                      title: Text(
-                        sOf(p['name']),
-                        style: const TextStyle(fontWeight: FontWeight.w700),
-                      ),
-                      subtitle: Text(
-                        [
-                          if (sOf(p['sku']).isNotEmpty) 'SKU ${sOf(p['sku'])}',
-                          if (stock != null)
-                            'Stock ${qtyFmt(dOf(stock), weight: w)}',
-                          'Cost ${money(dOf(p['costPrice']))}${w ? '/kg' : ''}',
-                        ].join(' • '),
-                      ),
-                      trailing: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Text(
-                            w
-                                ? '${money(dOf(p['salePrice']))}/kg'
-                                : money(dOf(p['salePrice'])),
-                            style: const TextStyle(
-                              fontWeight: FontWeight.w800,
-                              color: accent,
-                            ),
-                          ),
-                          PopupMenuButton<String>(
-                            onSelected: (v) =>
-                                v == 'edit' ? _edit(p) : _delete(p),
-                            itemBuilder: (_) => [
-                              PopupMenuItem(
-                                value: 'edit',
-                                child: Text(tr('edit')),
-                              ),
-                              PopupMenuItem(
-                                value: 'delete',
-                                child: Text(tr('delete')),
-                              ),
-                            ],
-                          ),
-                        ],
-                      ),
-                      onTap: () => _edit(p),
-                    ),
-                  );
-                },
-              ),
-            ),
-          ),
-        ],
-      ),
-      floatingActionButton: FloatingActionButton.extended(
-        onPressed: () => _edit(),
-        backgroundColor: accent,
-        foregroundColor: Colors.white,
-        icon: const Icon(Icons.add),
-        label: Text('${tr('add')} Product'),
-      ),
-    );
-  }
-}
-
-class ProductFormScreen extends StatefulWidget {
-  const ProductFormScreen({super.key, this.product});
-  final J? product;
-  @override
-  State<ProductFormScreen> createState() => _ProductFormScreenState();
-}
-
-class _ProductFormScreenState extends State<ProductFormScreen> {
-  final _form = GlobalKey<FormState>();
-  late final _name = TextEditingController(text: sOf(widget.product?['name']));
-  late final _sku = TextEditingController(text: sOf(widget.product?['sku']));
-  late final _barcode = TextEditingController(
-    text: sOf(widget.product?['barcode']),
-  );
-  late final _sale = TextEditingController(
-    text: widget.product == null ? '' : '${dOf(widget.product!['salePrice'])}',
-  );
-  late final _cost = TextEditingController(
-    text: widget.product == null ? '' : '${dOf(widget.product!['costPrice'])}',
-  );
-  late final _low = TextEditingController(
-    text: '${dOf(widget.product?['lowStockThreshold'])}',
-  );
-  late final _taxPct = TextEditingController(
-    text: '${dOf(widget.product?['taxRateBps']) / 100}',
-  );
-  late final _batchNo = TextEditingController(
-    text: sOf(asMap(widget.product?['batch'])['batchNo']),
-  );
-  late final _expiry = TextEditingController(
-    text: dateFmt(asMap(widget.product?['batch'])['expiryDate']),
-  );
-  bool _weight = false;
-  bool _track = true;
-  String? _categoryId;
-  String? _brandId;
-  String? _unitId;
-  List<J> _categories = [];
-  List<J> _brands = [];
-  List<J> _units = [];
-  final List<J> _variants = [];
-  bool _busy = false;
-
-  @override
-  void initState() {
-    super.initState();
-    final p = widget.product;
-    _weight = bOf(p?['sellByWeight']);
-    _track = p == null ? true : bOf(p['trackStock']);
-    _categoryId = _refId(p?['categoryId']);
-    _brandId = _refId(p?['brandId']);
-    _unitId = _refId(p?['unitId']);
-    if (p?['variants'] is List) _variants.addAll(asList(p!['variants']));
-    _loadPickers();
-  }
-
-  String? _refId(dynamic v) {
-    if (v == null) return null;
-    if (v is Map) return idOf(asMap(v));
-    final s = v.toString();
-    return s.isEmpty ? null : s;
-  }
-
-  Future<void> _loadPickers() async {
-    try {
-      final r = await Future.wait([
-        state.api.get('/categories'),
-        state.api.get('/brands'),
-        state.api.get('/units'),
-      ]);
-      if (mounted) {
-        setState(() {
-          _categories = asList(unwrap(r[0]));
-          _brands = asList(unwrap(r[1]));
-          _units = asList(unwrap(r[2]));
-        });
-      }
-    } catch (_) {}
-  }
-
-  Future<void> _quickAdd(String kind) async {
-    final ctrl = TextEditingController();
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (_) => AlertDialog(
-        title: Text('New $kind'),
-        content: TextField(
-          controller: ctrl,
-          autofocus: true,
-          decoration: InputDecoration(labelText: '$kind name'),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: Text(tr('cancel')),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: Text(tr('add')),
-          ),
-        ],
-      ),
-    );
-    if (ok != true || ctrl.text.trim().isEmpty) return;
-    final path = switch (kind) {
-      'Category' => '/categories',
-      'Brand' => '/brands',
-      _ => '/units',
-    };
-    try {
-      final body = kind == 'Unit'
-          ? {'name': ctrl.text.trim(), 'shortName': ctrl.text.trim()}
-          : {'name': ctrl.text.trim()};
-      final created = asMap(unwrap(await state.api.post(path, body)));
-      await _loadPickers();
-      setState(() {
-        if (kind == 'Category') _categoryId = idOf(created);
-        if (kind == 'Brand') _brandId = idOf(created);
-        if (kind == 'Unit') _unitId = idOf(created);
-      });
-    } catch (e) {
-      if (mounted) snack(context, '$e', error: true);
-    }
-  }
-
-  Widget _picker(
-    String label,
-    List<J> items,
-    String? value,
-    ValueChanged<String?> onChanged,
-  ) {
-    final valid = items.any((e) => idOf(e) == value) ? value : null;
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 12),
-      child: Row(
-        children: [
-          Expanded(
-            child: DropdownButtonFormField<String>(
-              initialValue: valid,
-              decoration: InputDecoration(labelText: label),
-              items: items
-                  .map(
-                    (e) => DropdownMenuItem(
-                      value: idOf(e),
-                      child: Text(sOf(e['name'])),
-                    ),
-                  )
-                  .toList(),
-              onChanged: onChanged,
-            ),
-          ),
-          IconButton(
-            icon: const Icon(Icons.add_circle_outline, color: accent),
-            tooltip: 'Quick add $label',
-            onPressed: () => _quickAdd(label),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Future<void> _save() async {
-    if (!_form.currentState!.validate()) return;
     setState(() => _busy = true);
-    final body = <String, dynamic>{
-      'name': _name.text.trim(),
-      'sku': _sku.text.trim(),
-      'barcode': _barcode.text.trim(),
-      if (_categoryId != null) 'categoryId': _categoryId,
-      if (_brandId != null) 'brandId': _brandId,
-      if (_unitId != null) 'unitId': _unitId,
-      'sellByWeight': _weight,
-      'unitType': _weight ? 'kg' : 'unit',
-      'salePrice': double.tryParse(_sale.text) ?? 0,
-      'costPrice': double.tryParse(_cost.text) ?? 0,
-      'taxRateBps': ((double.tryParse(_taxPct.text) ?? 0) * 100).round(),
-      'trackStock': _track,
-      'lowStockThreshold': double.tryParse(_low.text) ?? 0,
-      'variants': _variants,
-      if (_batchNo.text.trim().isNotEmpty || _expiry.text.trim().isNotEmpty)
-        'batch': {
-          'batchNo': _batchNo.text.trim(),
-          if (_expiry.text.trim().isNotEmpty) 'expiryDate': _expiry.text.trim(),
-        },
-    };
-    try {
-      if (widget.product == null) {
-        await state.api.post('/products', body);
-      } else {
-        await state.api.patch('/products/${idOf(widget.product!)}', body);
-      }
-      if (mounted) Navigator.pop(context, true);
-    } catch (e) {
-      if (mounted) snack(context, '$e', error: true);
-    } finally {
-      if (mounted) setState(() => _busy = false);
-    }
+    await runAction(context, () async {
+      final res = asMap(
+        unwrap(await state.api.post('/products/import', {'rows': rows})),
+      );
+      final errors = asList(res['errors']);
+      setState(
+        () => _result =
+            'Imported ${res['created']} product(s).${errors.isEmpty ? '' : '\nErrors: ${errors.map((e) => 'Row ${e['row']}: ${e['message']}').join('; ')}'}',
+      );
+    });
+    if (mounted) setState(() => _busy = false);
   }
 
   @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(
-        title: Text(widget.product == null ? 'Add Product' : 'Edit Product'),
+  Widget build(BuildContext context) => FormScaffold(
+    title: 'Import Products',
+    saving: _busy,
+    saveLabel: 'Preview & Import',
+    onSave: _import,
+    children: [
+      const Text(
+        'Step 1: Download Blank Template',
+        style: TextStyle(fontWeight: FontWeight.w800, fontSize: 15),
       ),
-      body: Form(
-        key: _form,
-        child: ListView(
-          padding: const EdgeInsets.all(16),
-          children: [
-            textField(_name, 'Product name', validator: requiredV),
-            Row(
-              children: [
-                Expanded(child: textField(_sku, 'SKU')),
-                const SizedBox(width: 10),
-                Expanded(child: textField(_barcode, 'Barcode')),
-              ],
-            ),
-            SwitchListTile(
-              contentPadding: EdgeInsets.zero,
-              title: const Text('Sell by weight (KG)'),
-              subtitle: const Text(
-                'Price is per KG; POS asks for weight (kg/g) at sale time.',
-              ),
-              value: _weight,
-              activeThumbColor: accent,
-              onChanged: (v) => setState(() => _weight = v),
-            ),
-            Row(
-              children: [
-                Expanded(
-                  child: textField(
-                    _sale,
-                    _weight ? 'Sale price / KG' : 'Sale price',
-                    keyboard: const TextInputType.numberWithOptions(
-                      decimal: true,
-                    ),
-                    validator: requiredV,
-                  ),
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: textField(
-                    _cost,
-                    _weight ? 'Cost price / KG' : 'Cost price',
-                    keyboard: const TextInputType.numberWithOptions(
-                      decimal: true,
-                    ),
-                  ),
-                ),
-              ],
-            ),
-            Row(
-              children: [
-                Expanded(
-                  child: textField(
-                    _low,
-                    'Low stock threshold',
-                    keyboard: const TextInputType.numberWithOptions(
-                      decimal: true,
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: textField(
-                    _taxPct,
-                    'Tax %',
-                    keyboard: const TextInputType.numberWithOptions(
-                      decimal: true,
-                    ),
-                  ),
-                ),
-              ],
-            ),
-            _picker(
-              'Category',
-              _categories,
-              _categoryId,
-              (v) => setState(() => _categoryId = v),
-            ),
-            _picker(
-              'Brand',
-              _brands,
-              _brandId,
-              (v) => setState(() => _brandId = v),
-            ),
-            _picker(
-              'Unit',
-              _units,
-              _unitId,
-              (v) => setState(() => _unitId = v),
-            ),
-            SwitchListTile(
-              contentPadding: EdgeInsets.zero,
-              title: const Text('Track stock'),
-              value: _track,
-              activeThumbColor: accent,
-              onChanged: (v) => setState(() => _track = v),
-            ),
-            const SectionTitle('Batch / Expiry'),
-            Row(
-              children: [
-                Expanded(child: textField(_batchNo, 'Batch no.')),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: textField(
-                    _expiry,
-                    'Expiry (YYYY-MM-DD)',
-                    keyboard: TextInputType.datetime,
-                  ),
-                ),
-              ],
-            ),
-            SectionTitle(
-              'Variants',
-              action: TextButton.icon(
-                onPressed: () => setState(
-                  () => _variants.add({
-                    'name': '',
-                    'sku': '',
-                    'salePrice': 0,
-                    'costPrice': 0,
-                  }),
-                ),
-                icon: const Icon(Icons.add),
-                label: const Text('Add variant'),
-              ),
-            ),
-            for (var i = 0; i < _variants.length; i++)
-              Card(
-                margin: const EdgeInsets.only(bottom: 10),
-                child: Padding(
-                  padding: const EdgeInsets.all(12),
-                  child: Column(
-                    children: [
-                      Row(
-                        children: [
-                          Expanded(
-                            child: TextFormField(
-                              initialValue: sOf(_variants[i]['name']),
-                              decoration: const InputDecoration(
-                                labelText: 'Variant name',
-                              ),
-                              onChanged: (v) => _variants[i]['name'] = v,
-                            ),
-                          ),
-                          IconButton(
-                            icon: const Icon(
-                              Icons.delete_outline,
-                              color: Colors.redAccent,
-                            ),
-                            onPressed: () =>
-                                setState(() => _variants.removeAt(i)),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 10),
-                      Row(
-                        children: [
-                          Expanded(
-                            child: TextFormField(
-                              initialValue: sOf(_variants[i]['sku']),
-                              decoration: const InputDecoration(
-                                labelText: 'SKU',
-                              ),
-                              onChanged: (v) => _variants[i]['sku'] = v,
-                            ),
-                          ),
-                          const SizedBox(width: 10),
-                          Expanded(
-                            child: TextFormField(
-                              initialValue: '${dOf(_variants[i]['salePrice'])}',
-                              keyboardType:
-                                  const TextInputType.numberWithOptions(
-                                    decimal: true,
-                                  ),
-                              decoration: const InputDecoration(
-                                labelText: 'Sale price',
-                              ),
-                              onChanged: (v) => _variants[i]['salePrice'] =
-                                  double.tryParse(v) ?? 0,
-                            ),
-                          ),
-                          const SizedBox(width: 10),
-                          Expanded(
-                            child: TextFormField(
-                              initialValue: '${dOf(_variants[i]['costPrice'])}',
-                              keyboardType:
-                                  const TextInputType.numberWithOptions(
-                                    decimal: true,
-                                  ),
-                              decoration: const InputDecoration(
-                                labelText: 'Cost price',
-                              ),
-                              onChanged: (v) => _variants[i]['costPrice'] =
-                                  double.tryParse(v) ?? 0,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            const SizedBox(height: 16),
-            FilledButton(
-              onPressed: _busy ? null : _save,
-              child: Text(_busy ? 'Saving…' : tr('save')),
-            ),
-          ],
+      const SizedBox(height: 6),
+      OutlinedButton.icon(
+        onPressed: () => copyText(
+          context,
+          'name,sku,salePrice,costPrice,sellByWeight,openingStock\nRice Basmati,RICE-01,400,320,true,50\nSugar,SUG-01,180,150,true,25',
+          'CSV template',
         ),
+        icon: const Icon(Icons.download_outlined),
+        label: const Text('Copy CSV Template'),
       ),
-    );
-  }
+      const SizedBox(height: 16),
+      const Text(
+        'Step 2: Paste CSV Data',
+        style: TextStyle(fontWeight: FontWeight.w800, fontSize: 15),
+      ),
+      const SizedBox(height: 6),
+      const Text(
+        'Fill the template (Excel / Sheets), then paste the CSV rows here. '
+        'sellByWeight=true means price per KG and openingStock in KG.',
+        style: TextStyle(color: muted, fontSize: 13),
+      ),
+      const SizedBox(height: 10),
+      akField(
+        _csv,
+        'CSV Data',
+        maxLines: 8,
+        hint: 'name,sku,salePrice,costPrice,sellByWeight,openingStock',
+      ),
+      const Text(
+        'Step 3: Preview & Import — tap the button below.',
+        style: TextStyle(fontWeight: FontWeight.w800, fontSize: 15),
+      ),
+      if (_result.isNotEmpty) ...[
+        const SizedBox(height: 12),
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(14),
+            child: Text(
+              _result,
+              style: const TextStyle(fontWeight: FontWeight.w600),
+            ),
+          ),
+        ),
+      ],
+    ],
+  );
 }
 
-// ------------------------------ Inventory ----------------------------------
-class InventoryScreen extends StatefulWidget {
-  const InventoryScreen({super.key});
+class ExportProductsScreen extends StatefulWidget {
+  const ExportProductsScreen({super.key});
   @override
-  State<InventoryScreen> createState() => _InventoryScreenState();
+  State<ExportProductsScreen> createState() => _ExportProductsScreenState();
 }
 
-class _InventoryScreenState extends State<InventoryScreen>
-    with SingleTickerProviderStateMixin {
-  late final _tabs = TabController(length: 3, vsync: this);
-  late Future<J> _future;
-
+class _ExportProductsScreenState extends State<ExportProductsScreen> {
+  late Future<List<J>> _future;
   @override
   void initState() {
     super.initState();
-    _future = _load();
-  }
-
-  Future<J> _load() async {
-    final r = await Future.wait([
-      state.api.get('/inventory'),
-      state.api.get('/inventory/low-stock'),
-      state.api.get('/inventory/movements'),
-      state.api.get('/stores'),
-      state.api.get('/warehouses'),
-      state.api.get('/products'),
-    ]);
-    return {
-      'stock': asList(unwrap(r[0])),
-      'low': asList(unwrap(r[1])),
-      'movements': asList(unwrap(r[2])),
-      'stores': asList(unwrap(r[3])),
-      'warehouses': asList(unwrap(r[4])),
-      'products': asList(unwrap(r[5])),
-    };
-  }
-
-  void _reload() => setState(() => _future = _load());
-
-  String _locName(J data, String type, String id) {
-    final list = asList(data[type == 'warehouse' ? 'warehouses' : 'stores']);
-    final m = list.where((e) => idOf(e) == id).firstOrNull;
-    return m == null ? type : sOf(m['name']);
-  }
-
-  Future<void> _adjust(J data) async {
-    final products = asList(data['products']);
-    String? productId;
-    var locType = 'store';
-    String? locId;
-    final delta = TextEditingController();
-    final reason = TextEditingController();
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (_) => StatefulBuilder(
-        builder: (context, setS) {
-          final locs = asList(
-            data[locType == 'warehouse' ? 'warehouses' : 'stores'],
-          );
-          return AlertDialog(
-            title: const Text('Stock Adjustment'),
-            content: SizedBox(
-              width: 420,
-              child: SingleChildScrollView(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    DropdownButtonFormField<String>(
-                      initialValue: productId,
-                      decoration: const InputDecoration(labelText: 'Product'),
-                      items: products
-                          .map(
-                            (p) => DropdownMenuItem(
-                              value: idOf(p),
-                              child: Text(sOf(p['name'])),
-                            ),
-                          )
-                          .toList(),
-                      onChanged: (v) => setS(() => productId = v),
-                    ),
-                    const SizedBox(height: 12),
-                    SegmentedButton<String>(
-                      segments: const [
-                        ButtonSegment(value: 'store', label: Text('Store')),
-                        ButtonSegment(
-                          value: 'warehouse',
-                          label: Text('Warehouse'),
-                        ),
-                      ],
-                      selected: {locType},
-                      onSelectionChanged: (s) => setS(() {
-                        locType = s.first;
-                        locId = null;
-                      }),
-                    ),
-                    const SizedBox(height: 12),
-                    DropdownButtonFormField<String>(
-                      initialValue: locId,
-                      decoration: const InputDecoration(labelText: 'Location'),
-                      items: locs
-                          .map(
-                            (l) => DropdownMenuItem(
-                              value: idOf(l),
-                              child: Text(sOf(l['name'])),
-                            ),
-                          )
-                          .toList(),
-                      onChanged: (v) => setS(() => locId = v),
-                    ),
-                    const SizedBox(height: 12),
-                    textField(
-                      delta,
-                      'Quantity change (+ / −, KG decimal ok)',
-                      keyboard: const TextInputType.numberWithOptions(
-                        decimal: true,
-                        signed: true,
-                      ),
-                    ),
-                    textField(reason, 'Reason'),
-                  ],
-                ),
-              ),
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(context, false),
-                child: Text(tr('cancel')),
-              ),
-              FilledButton(
-                onPressed: () => Navigator.pop(context, true),
-                child: Text(tr('save')),
-              ),
-            ],
-          );
-        },
-      ),
-    );
-    if (ok != true) return;
-    if (productId == null || locId == null) {
-      if (mounted) snack(context, 'Pick product and location.', error: true);
-      return;
-    }
-    try {
-      await state.api.post('/inventory/adjustments', {
-        'productId': productId,
-        'locationType': locType,
-        'locationId': locId,
-        'quantityDelta': double.tryParse(delta.text) ?? 0,
-        'reason': reason.text.trim(),
-      });
-      _reload();
-    } catch (e) {
-      if (mounted) snack(context, '$e', error: true);
-    }
-  }
-
-  Future<void> _transfer(J data) async {
-    final products = asList(data['products']);
-    String? productId;
-    var fromType = 'warehouse';
-    var toType = 'store';
-    String? fromId;
-    String? toId;
-    final qty = TextEditingController();
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (_) => StatefulBuilder(
-        builder: (context, setS) {
-          List<J> locs(String t) =>
-              asList(data[t == 'warehouse' ? 'warehouses' : 'stores']);
-          Widget locPicker(
-            String label,
-            String type,
-            String? value,
-            void Function(String, String?) onPick,
-          ) => Column(
-            children: [
-              SegmentedButton<String>(
-                segments: const [
-                  ButtonSegment(value: 'store', label: Text('Store')),
-                  ButtonSegment(value: 'warehouse', label: Text('Warehouse')),
-                ],
-                selected: {type},
-                onSelectionChanged: (s) => setS(() => onPick(s.first, null)),
-              ),
-              const SizedBox(height: 8),
-              DropdownButtonFormField<String>(
-                initialValue: value,
-                decoration: InputDecoration(labelText: label),
-                items: locs(type)
-                    .map(
-                      (l) => DropdownMenuItem(
-                        value: idOf(l),
-                        child: Text(sOf(l['name'])),
-                      ),
-                    )
-                    .toList(),
-                onChanged: (v) => setS(() => onPick(type, v)),
-              ),
-            ],
-          );
-          return AlertDialog(
-            title: const Text('Transfer Stock'),
-            content: SizedBox(
-              width: 420,
-              child: SingleChildScrollView(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    DropdownButtonFormField<String>(
-                      initialValue: productId,
-                      decoration: const InputDecoration(labelText: 'Product'),
-                      items: products
-                          .map(
-                            (p) => DropdownMenuItem(
-                              value: idOf(p),
-                              child: Text(sOf(p['name'])),
-                            ),
-                          )
-                          .toList(),
-                      onChanged: (v) => setS(() => productId = v),
-                    ),
-                    const SizedBox(height: 14),
-                    const Align(
-                      alignment: Alignment.centerLeft,
-                      child: Text(
-                        'From',
-                        style: TextStyle(fontWeight: FontWeight.w700),
-                      ),
-                    ),
-                    const SizedBox(height: 6),
-                    locPicker('From location', fromType, fromId, (t, id) {
-                      fromType = t;
-                      fromId = id;
-                    }),
-                    const SizedBox(height: 14),
-                    const Align(
-                      alignment: Alignment.centerLeft,
-                      child: Text(
-                        'To',
-                        style: TextStyle(fontWeight: FontWeight.w700),
-                      ),
-                    ),
-                    const SizedBox(height: 6),
-                    locPicker('To location', toType, toId, (t, id) {
-                      toType = t;
-                      toId = id;
-                    }),
-                    const SizedBox(height: 12),
-                    textField(
-                      qty,
-                      'Quantity (KG decimal ok)',
-                      keyboard: const TextInputType.numberWithOptions(
-                        decimal: true,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(context, false),
-                child: Text(tr('cancel')),
-              ),
-              FilledButton(
-                onPressed: () => Navigator.pop(context, true),
-                child: const Text('Transfer'),
-              ),
-            ],
-          );
-        },
-      ),
-    );
-    if (ok != true) return;
-    if (productId == null || fromId == null || toId == null) {
-      if (mounted) {
-        snack(context, 'Pick product and both locations.', error: true);
-      }
-      return;
-    }
-    try {
-      await state.api.post('/inventory/transfers', {
-        'productId': productId,
-        'fromType': fromType,
-        'fromId': fromId,
-        'toType': toType,
-        'toId': toId,
-        'qty': double.tryParse(qty.text) ?? 0,
-      });
-      _reload();
-    } catch (e) {
-      if (mounted) snack(context, '$e', error: true);
-    }
+    _future = state.api.get('/products/export').then(asList);
   }
 
   @override
-  Widget build(BuildContext context) {
-    return AsyncView<J>(
+  Widget build(BuildContext context) => AkScaffold(
+    title: 'Export Products',
+    body: AsyncView<List<J>>(
       future: _future,
-      onRetry: _reload,
-      builder: (data) {
-        final stock = asList(data['stock']);
-        final low = asList(data['low']);
-        final movements = asList(data['movements']);
-        return Scaffold(
-          body: Column(
-            children: [
-              Material(
-                color: Colors.white,
-                child: TabBar(
-                  controller: _tabs,
-                  labelColor: accent,
-                  tabs: [
-                    Tab(text: 'Stock (${stock.length})'),
-                    Tab(text: 'Low Stock (${low.length})'),
-                    const Tab(text: 'Movements'),
-                  ],
+      isEmpty: (d) => d.isEmpty,
+      emptyMessage: 'No products found to export.',
+      builder: (rows) {
+        final csv = [
+          'name,code,type,salePrice,purchasePrice,dealerPrice,wholesalePrice,sellByWeight',
+          for (final p in rows)
+            '${sOf(p['name'])},${sOf(p['code'])},${sOf(p['type'], 'product')},${dOf(p['salePrice'])},${dOf(p['costPrice'])},${dOf(p['dealerPrice'])},${dOf(p['wholesalePrice'])},${bOf(p['sellByWeight'])}',
+        ].join('\n');
+        return ListView(
+          padding: const EdgeInsets.fromLTRB(16, 14, 16, 24),
+          children: [
+            Text(
+              '${rows.length} product(s) ready to export as CSV.',
+              style: const TextStyle(fontWeight: FontWeight.w700),
+            ),
+            const SizedBox(height: 12),
+            FilledButton.icon(
+              onPressed: () => copyText(context, csv, 'Products CSV'),
+              icon: const Icon(Icons.copy_outlined),
+              label: const Text('Copy CSV (paste into Excel / Sheets)'),
+            ),
+            const SizedBox(height: 14),
+            Card(
+              child: Padding(
+                padding: const EdgeInsets.all(14),
+                child: SelectableText(
+                  csv,
+                  style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
                 ),
               ),
-              Expanded(
-                child: TabBarView(
-                  controller: _tabs,
-                  children: [
-                    stock.isEmpty
-                        ? const EmptyView(message: 'No stock records yet.')
-                        : ListView.builder(
-                            itemCount: stock.length,
-                            itemBuilder: (_, i) {
-                              final e = stock[i];
-                              final p = asMap(e['product']);
-                              final w = bOf(p['sellByWeight']);
-                              return Card(
-                                child: ListTile(
-                                  leading: Icon(
-                                    e['locationType'] == 'warehouse'
-                                        ? Icons.warehouse_outlined
-                                        : Icons.store_outlined,
-                                    color: accent,
-                                  ),
-                                  title: Text(
-                                    sOf(p['name'], 'Product'),
-                                    style: const TextStyle(
-                                      fontWeight: FontWeight.w700,
-                                    ),
-                                  ),
-                                  subtitle: Text(
-                                    _locName(
-                                      data,
-                                      sOf(e['locationType'], 'store'),
-                                      sOf(e['locationId']),
-                                    ),
-                                  ),
-                                  trailing: Text(
-                                    qtyFmt(dOf(e['quantity']), weight: w),
-                                    style: const TextStyle(
-                                      fontWeight: FontWeight.w800,
-                                      color: accent,
-                                    ),
-                                  ),
-                                ),
-                              );
-                            },
-                          ),
-                    low.isEmpty
-                        ? const EmptyView(message: 'No low-stock alerts. 🎉')
-                        : ListView.builder(
-                            itemCount: low.length,
-                            itemBuilder: (_, i) {
-                              final e = low[i];
-                              final p = asMap(e['product']);
-                              return Card(
-                                child: ListTile(
-                                  leading: const Icon(
-                                    Icons.warning_amber,
-                                    color: Colors.redAccent,
-                                  ),
-                                  title: Text(sOf(p['name'], 'Product')),
-                                  subtitle: Text(
-                                    'Threshold ${qtyFmt(dOf(e['threshold']), weight: bOf(p['sellByWeight']))}',
-                                  ),
-                                  trailing: Text(
-                                    qtyFmt(
-                                      dOf(e['quantity']),
-                                      weight: bOf(p['sellByWeight']),
-                                    ),
-                                    style: const TextStyle(
-                                      fontWeight: FontWeight.w800,
-                                      color: Colors.redAccent,
-                                    ),
-                                  ),
-                                ),
-                              );
-                            },
-                          ),
-                    movements.isEmpty
-                        ? const EmptyView(message: 'No stock movements yet.')
-                        : ListView.builder(
-                            itemCount: movements.length,
-                            itemBuilder: (_, i) {
-                              final m = movements[i];
-                              final p = asMap(m['product']);
-                              final delta = dOf(
-                                m['quantityDelta'] ?? m['qty'] ?? m['quantity'],
-                              );
-                              return Card(
-                                child: ListTile(
-                                  leading: Icon(
-                                    delta >= 0
-                                        ? Icons.arrow_circle_up
-                                        : Icons.arrow_circle_down,
-                                    color: delta >= 0
-                                        ? Colors.green.shade700
-                                        : Colors.redAccent,
-                                  ),
-                                  title: Text(
-                                    sOf(
-                                      p['name'],
-                                      sOf(m['productName'], 'Movement'),
-                                    ),
-                                  ),
-                                  subtitle: Text(
-                                    '${sOf(m['type'], sOf(m['reason']))} • ${dateFmt(m['createdAt'] ?? m['date'])}',
-                                  ),
-                                  trailing: Text(
-                                    '${delta >= 0 ? '+' : ''}${qtyFmt(delta, weight: bOf(p['sellByWeight']))}',
-                                    style: const TextStyle(
-                                      fontWeight: FontWeight.w700,
-                                    ),
-                                  ),
-                                ),
-                              );
-                            },
-                          ),
-                  ],
-                ),
-              ),
-            ],
-          ),
-          floatingActionButton: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.end,
-            children: [
-              FloatingActionButton.extended(
-                heroTag: 'transfer',
-                onPressed: () => _transfer(data),
-                backgroundColor: navy2,
-                foregroundColor: Colors.white,
-                icon: const Icon(Icons.swap_horiz),
-                label: const Text('Transfer'),
-              ),
-              const SizedBox(height: 10),
-              FloatingActionButton.extended(
-                heroTag: 'adjust',
-                onPressed: () => _adjust(data),
-                backgroundColor: accent,
-                foregroundColor: Colors.white,
-                icon: const Icon(Icons.tune),
-                label: const Text('Adjust'),
-              ),
-            ],
-          ),
+            ),
+          ],
         );
       },
-    );
-  }
+    ),
+  );
+}
+
+// -------------------------------- Warranty ---------------------------------
+class WarrantyScreen extends StatelessWidget {
+  const WarrantyScreen({super.key});
+  @override
+  Widget build(BuildContext context) => CrudList(
+    title: 'Warranty',
+    path: '/warranties',
+    icon: Icons.verified_user_outlined,
+    searchHint: 'Search by warranty / serial number',
+    emptyMessage: 'No warranties yet.',
+    fabLabel: 'Add Warranty',
+    tileTitle: (r) => sOf(r['warrantyNumber'], 'Warranty'),
+    tileSubtitle: (r) =>
+        'Serial ${sOf(r['serialNumber'])} • ${dOf(r['months']).toStringAsFixed(0)} months • Ends ${dateFmt(r['endDate'])} • ${titleCase(sOf(r['status'], 'active'))}',
+    formBuilder: (existing) => GenericForm(
+      title: existing != null ? 'Edit Warranty' : 'Add Warranty',
+      path: '/warranties',
+      existing: existing,
+      specs: [
+        FSpec(
+          'productId',
+          'Product',
+          type: 'dropdown',
+          optionsLoader: () async {
+            final rows = await state.api.listOrEmpty('/products?limit=200');
+            return [for (final r in rows) (idOf(r), sOf(r['name']))];
+          },
+        ),
+        const FSpec('warrantyNumber', 'Warranty Number'),
+        const FSpec('serialNumber', 'Serial Number'),
+        const FSpec('months', 'Warranty Months', type: 'num'),
+        const FSpec('startDate', 'Start Date', type: 'date'),
+        const FSpec('note', 'Note (Optional)', type: 'textarea'),
+      ],
+    ),
+  );
 }

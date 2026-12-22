@@ -1,4 +1,23 @@
 # Changelog
+## 2026-12-23 — Phase 2 Flutter UI rebuild
+- Fresh AK Traders Flutter UI matching Nodex Pro design/flow (verified from
+  user videos): light theme, pastel decorative circles, blue/purple primary,
+  colorful Material icon tiles, original assets only. No subscription/
+  package/upgrade/referral anywhere.
+- Home (summary card + 35-tile grid in verified order), bottom nav with
+  center Sale FAB, honest rule-based assistant sheet, verified drawer,
+  dashboard with available balance/metrics toggle/date range/CustomPainter
+  donut + metric cards.
+- All screens wired to Phase 1 backend APIs with real data, empty states,
+  search/filters: auth/business, income/expense, parties/dues, products/
+  services (full Add Product), KG sale/purchase/quotation/draft + split
+  payments + offline queue, stock suite, accounts/transactions, production,
+  loss/profit, invest, loan, staff/permissions/ledger, HRM, assets, printer
+  settings, 29 reports, online shop admin, full settings.
+- `flutter analyze` no issues; `flutter build web --release` success;
+  bundle replaced in backend/public. Local end-to-end API smoke passed.
+  One-line backend fix (default-store id in resolveLoc); tests 29/29.
+- Not deployed (next phase).
 ## 2026-12-22 — Initial build
 - New separate project; original implementation, AK Traders branding,
   no subscription/paywall.

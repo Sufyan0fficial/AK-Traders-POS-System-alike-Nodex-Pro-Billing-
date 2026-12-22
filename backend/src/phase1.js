@@ -515,7 +515,7 @@ function registerPhase1(t, ctx) {
     if (!locationId) {
       const store = await defaultStore(req.businessId);
       if (!store) throw badRequest('locationId/storeId/warehouseId is required (no default store)');
-      locationType = 'store'; locationId = store._id;
+      locationType = 'store'; locationId = String(store._id);
     }
     await resolveLocation(req, locationType, locationId);
     return { locationType, locationId };
