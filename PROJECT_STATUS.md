@@ -1,8 +1,12 @@
 # Project Status — AK Traders (Nodex-style POS)
 
-Updated: 2026-12-22
+Updated: 2026-12-23
 
 ## Done (verified)
+- Phase 1 backend (2026-12-23): full Nodex-like module coverage per
+  docs/API_CONTRACT.md "Phase 1 additions" (parties/accounts/HRM/reports/
+  online shop/settings/etc.), 29/29 backend tests. Flutter rebuild is the
+  next phase against this contract; app not touched in Phase 1.
 - Backend (Node/Express/MongoDB, multi-tenant, RBAC admin/manager/cashier):
   auth + rotating refresh, businesses/members, stores/warehouses, catalog
   (variants/batch/category/brand/unit, CSV import/export), inventory

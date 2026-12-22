@@ -17,8 +17,9 @@ const {
 
 const ACCESS_SECRET = process.env.JWT_ACCESS_SECRET || 'dev-access-secret-change-me';
 const REFRESH_SECRET = process.env.JWT_REFRESH_SECRET || 'dev-refresh-secret-change-me';
-const ROLES = ['admin', 'manager', 'cashier'];
-const PAYMENT_METHODS = ['cash', 'card', 'bank', 'wallet', 'due'];
+const ROLES = ['admin', 'manager', 'cashier', 'staff'];
+const { registerPhase1, ensureDefaultAccount, recordAccountTxn } = require('./phase1');
+const PAYMENT_METHODS = ['cash', 'card', 'bank', 'wallet', 'mobile_money', 'due'];
 const isId = (v) => typeof v === 'string' && mongoose.isValidObjectId(v);
 
 /* ---------------- auth helpers ---------------- */
@@ -68,11 +69,20 @@ const requireTenant = h(async (req, _res, next) => {
   req.business = business;
   req.businessId = business._id;
   req.role = membership.role;
+  req.membership = membership;
+  req.permissions = membership.permissions || [];
   next();
 });
 
 const requireRole = (...roles) => (req, _res, next) =>
-  roles.includes(req.role) ? next() : next(forbidden(`Requires role: ${roles.join(' or ')}`));
+  (roles.includes(req.role) || (req.permissions || []).includes('*'))
+    ? next() : next(forbidden(`Requires role: ${roles.join(' or ')}`));
+const requirePermission = (perm) => (req, _res, next) => {
+  const perms = req.permissions || [];
+  const ok = ['admin', 'manager'].includes(req.role) || perms.includes('*')
+    || perms.includes(perm) || perms.includes(perm.split(':')[0]);
+  return ok ? next() : next(forbidden(`Requires permission: ${perm}`));
+};
 const adminManager = requireRole('admin', 'manager');
 const anyRole = requireRole(...ROLES);
 
@@ -295,14 +305,18 @@ function createApp(options = {}) {
   /* ----- auth ----- */
   api.post('/auth/register', h(async (req, res) => {
     const { name, email, password } = req.body || {};
+    const confirmPassword = (req.body || {}).confirmPassword ?? (req.body || {}).confirm_password;
     if (!name || !email || !password) throw badRequest('name, email and password are required');
+    if (confirmPassword !== undefined && String(confirmPassword) !== String(password)) {
+      throw badRequest('Password and confirm password do not match');
+    }
     if (String(password).length < 6) throw badRequest('Password must be at least 6 characters');
     const normalized = String(email).toLowerCase().trim();
     if (await M.User.findOne({ email: normalized })) {
       throw new ApiError(409, 'EMAIL_TAKEN', 'An account with this email already exists');
     }
     const user = await M.User.create({
-      name: String(name).trim(), email: normalized,
+      name: String(name).trim(), email: normalized, phone: (req.body || {}).phone || '',
       passwordHash: await bcrypt.hash(String(password), 10),
     });
     res.status(201).json(await issueTokens(user));
@@ -353,6 +367,27 @@ function createApp(options = {}) {
     res.json({ user: publicUser(user) });
   }));
 
+  api.patch('/auth/profile', requireAuth, h(async (req, res) => {
+    const data = pick(req.body, ['name', 'phone', 'avatarUrl', 'notificationPrefs']);
+    const user = await M.User.findByIdAndUpdate(req.userId, data, { returnDocument: 'after', runValidators: true });
+    if (!user) throw unauthorized();
+    res.json({ user: publicUser(user) });
+  }));
+
+  api.post('/auth/change-password', requireAuth, h(async (req, res) => {
+    const { currentPassword, newPassword } = req.body || {};
+    const confirm = (req.body || {}).confirmPassword ?? (req.body || {}).confirm_password;
+    if (!currentPassword || !newPassword) throw badRequest('currentPassword and newPassword are required');
+    if (confirm !== undefined && String(confirm) !== String(newPassword)) throw badRequest('Password and confirm password do not match');
+    if (String(newPassword).length < 6) throw badRequest('Password must be at least 6 characters');
+    const user = await M.User.findById(req.userId);
+    if (!user || !(await bcrypt.compare(String(currentPassword), user.passwordHash))) throw unauthorized('Current password is incorrect');
+    user.passwordHash = await bcrypt.hash(String(newPassword), 10);
+    await user.save();
+    await M.RefreshToken.updateMany({ userId: user._id, revokedAt: null }, { revokedAt: new Date() });
+    res.json({ data: { changed: true } });
+  }));
+
   /* ----- businesses & members (membership checked per :id, no tenant header) ----- */
   const businessMember = (roles) => h(async (req, _res, next) => {
     if (!isId(req.params.id)) throw notFound('Business not found');
@@ -374,9 +409,11 @@ function createApp(options = {}) {
     const business = await M.Business.create({
       name: String(name).trim(), ownerId: req.userId,
       currency: currency || 'PKR', language: language || 'en',
+      ...pick(req.body, ['address', 'phone', 'email', 'logoUrl', 'ownerName', 'city', 'country', 'invoicePrefix', 'taxRateBps']),
     });
-    await M.Membership.create({ businessId: business._id, userId: req.userId, role: 'admin' });
+    await M.Membership.create({ businessId: business._id, userId: req.userId, role: 'admin', title: 'Owner', permissions: ['*'] });
     await M.Store.create({ businessId: business._id, name: 'Main Store', isDefault: true });
+    await ensureDefaultAccount(business._id);
     res.status(201).json({ data: { business, role: 'admin' } });
   }));
 
@@ -395,7 +432,7 @@ function createApp(options = {}) {
   }));
 
   api.patch('/businesses/:id', requireAuth, businessMember(['admin', 'manager']), h(async (req, res) => {
-    const data = pick(req.body, ['name', 'currency', 'language', 'taxRateBps', 'invoicePrefix', 'address', 'phone']);
+    const data = pick(req.body, ['name', 'currency', 'language', 'taxRateBps', 'invoicePrefix', 'purchaseInvoicePrefix', 'quotationPrefix', 'address', 'phone', 'email', 'logoUrl', 'ownerName', 'city', 'country']);
     if (req.body.onlineStore && typeof req.body.onlineStore === 'object') {
       const os = pick(req.body.onlineStore, ['enabled', 'slug', 'tagline']);
       if (os.slug !== undefined) {
@@ -413,9 +450,9 @@ function createApp(options = {}) {
 
   api.delete('/businesses/:id', requireAuth, businessMember(['admin']), h(async (req, res) => {
     const businessId = req.business._id;
-    const scoped = [M.Store, M.Warehouse, M.Category, M.Brand, M.Unit, M.Product, M.StockLevel,
-      M.StockMovement, M.Customer, M.Supplier, M.PartyPayment, M.Sale, M.Purchase,
-      M.PurchaseOrder, M.ReturnDoc, M.Expense, M.OnlineOrder, M.Notification, M.Membership];
+    const scoped = Object.values(M).filter(
+      (Model) => Model && Model.schema && Model.schema.path && Model.schema.path('businessId'),
+    );
     for (const Model of scoped) await Model.deleteMany({ businessId });
     await M.Business.findByIdAndDelete(businessId);
     res.json({ data: { id: String(req.business._id), deleted: true } });
@@ -426,7 +463,9 @@ function createApp(options = {}) {
     const users = await M.User.find({ _id: { $in: memberships.map((m) => m.userId) } });
     const byId = new Map(users.map((u) => [String(u._id), u]));
     const data = memberships.map((m) => ({
-      id: String(m._id), userId: String(m.userId), role: m.role,
+      id: String(m._id), userId: String(m.userId), role: m.role, title: m.title || '',
+      storeId: m.storeId ? String(m.storeId) : null, permissions: m.permissions || [],
+      permissionGroups: m.permissionGroups || [], status: m.status || 'active',
       user: byId.has(String(m.userId)) ? publicUser(byId.get(String(m.userId))) : null,
     }));
     res.json({ data, total: data.length, page: 1, limit: data.length || 100 });
@@ -434,21 +473,23 @@ function createApp(options = {}) {
 
   api.post('/businesses/:id/members', requireAuth, businessMember(['admin']), h(async (req, res) => {
     const { email, role } = req.body || {};
-    if (!email || !ROLES.includes(role)) throw badRequest('email and a valid role (admin|manager|cashier) are required');
+    if (!email || !ROLES.includes(role)) throw badRequest('email and a valid role (admin|manager|cashier|staff) are required');
     const user = await M.User.findOne({ email: String(email).toLowerCase().trim() });
     if (!user) throw notFound('No registered user with that email');
     const existing = await M.Membership.findOne({ businessId: req.business._id, userId: user._id });
     if (existing) throw new ApiError(409, 'ALREADY_MEMBER', 'That user is already a member');
-    const membership = await M.Membership.create({ businessId: req.business._id, userId: user._id, role });
+    const membership = await M.Membership.create({ businessId: req.business._id, userId: user._id, role, ...pick(req.body, ['title', 'storeId', 'permissions', 'permissionGroups']) });
     res.status(201).json({ data: { id: String(membership._id), userId: String(user._id), role, user: publicUser(user) } });
   }));
 
   api.patch('/businesses/:id/members/:userId', requireAuth, businessMember(['admin']), h(async (req, res) => {
     const { role } = req.body || {};
-    if (!ROLES.includes(role)) throw badRequest('A valid role is required');
+    if (role !== undefined && !ROLES.includes(role)) throw badRequest('A valid role is required');
     if (!isId(req.params.userId)) throw notFound('Member not found');
     const membership = await M.Membership.findOneAndUpdate(
-      { businessId: req.business._id, userId: req.params.userId }, { role }, { returnDocument: 'after' },
+      { businessId: req.business._id, userId: req.params.userId },
+      pick(req.body, ['role', 'title', 'storeId', 'permissions', 'permissionGroups', 'status']),
+      { returnDocument: 'after', runValidators: true },
     );
     if (!membership) throw notFound('Member not found');
     res.json({ data: { userId: String(membership.userId), role: membership.role } });
@@ -485,18 +526,30 @@ function createApp(options = {}) {
     },
   });
   registerCrud(t, '/warehouses', M.Warehouse, ['name', 'address', 'phone'], { required: ['name'] });
-  registerCrud(t, '/categories', M.Category, ['name'], { required: ['name'] });
-  registerCrud(t, '/brands', M.Brand, ['name'], { required: ['name'] });
-  registerCrud(t, '/units', M.Unit, ['name', 'shortName'], { required: ['name'] });
+  registerCrud(t, '/categories', M.Category, ['name', 'parentId', 'description', 'imageUrl', 'isActive'], { required: ['name'] });
+  registerCrud(t, '/subcategories', M.Category, ['name', 'parentId', 'description', 'imageUrl', 'isActive'], { required: ['name', 'parentId'] });
+  registerCrud(t, '/brands', M.Brand, ['name', 'description', 'imageUrl', 'isActive'], { required: ['name'] });
+  registerCrud(t, '/units', M.Unit, ['name', 'shortName', 'baseUnitId', 'conversionFactor', 'isWeight', 'conversions'], { required: ['name'] });
 
   /* ----- products ----- */
-  const productFields = ['name', 'sku', 'barcode', 'categoryId', 'brandId', 'unitId', 'sellByWeight',
-    'unitType', 'salePrice', 'costPrice', 'taxRateBps', 'trackStock', 'lowStockThreshold',
-    'imageUrl', 'variants', 'batch'];
+  const productFields = ['name', 'sku', 'barcode', 'code', 'type', 'categoryId', 'subcategoryId', 'brandId', 'unitId', 'sellByWeight',
+    'unitType', 'salePrice', 'costPrice', 'purchasePrice', 'dealerPrice', 'wholesalePrice', 'onlinePrice',
+    'taxRateBps', 'taxRateId', 'taxGroupId', 'taxType', 'trackStock', 'lowStockThreshold',
+    'imageUrl', 'variants', 'batch', 'serialNumber', 'trackSerial', 'serialNumbers', 'isFeatured',
+    'onlineShop', 'isActive', 'rack', 'row', 'position', 'manufactureDate', 'expireDate',
+    'marginPercent', 'description', 'warrantyMonths', 'warrantyNumber', 'durationMinutes', 'perHourRate', 'warehouseId'];
   const normalizeProduct = (_req, data) => {
     if (data.sellByWeight === true) data.unitType = 'kg';
     if (data.unitType === 'kg') data.sellByWeight = true;
-    for (const f of ['salePrice', 'costPrice', 'lowStockThreshold']) {
+    if (data.purchasePrice !== undefined && data.costPrice === undefined) data.costPrice = data.purchasePrice;
+    if (data.costPrice !== undefined && data.purchasePrice === undefined) data.purchasePrice = data.costPrice;
+    if (data.code && !data.barcode) data.barcode = data.code;
+    if (data.barcode && !data.code) data.code = data.barcode;
+    if (data.type === 'service') data.trackStock = false;
+    if (data.salePrice > 0 && data.costPrice !== undefined) {
+      data.marginPercent = Math.round(((data.salePrice - data.costPrice) / data.salePrice) * 10000) / 100;
+    }
+    for (const f of ['salePrice', 'costPrice', 'purchasePrice', 'dealerPrice', 'wholesalePrice', 'lowStockThreshold']) {
       if (data[f] !== undefined && (Number.isNaN(Number(data[f])) || Number(data[f]) < 0)) {
         throw badRequest(`${f} must be a non-negative number`);
       }
@@ -544,9 +597,14 @@ function createApp(options = {}) {
   t.get('/products', anyRole, h(async (req, res) => {
     const filter = { businessId: req.businessId };
     if (req.query.categoryId && isId(req.query.categoryId)) filter.categoryId = req.query.categoryId;
+    if (req.query.subcategoryId && isId(req.query.subcategoryId)) filter.subcategoryId = req.query.subcategoryId;
+    if (req.query.brandId && isId(req.query.brandId)) filter.brandId = req.query.brandId;
+    if (req.query.type) filter.type = req.query.type;
+    if (req.query.featured === 'true') filter.isFeatured = true;
+    if (req.query.onlineShop === 'true') filter.onlineShop = true;
     if (req.query.search) {
       const rx = new RegExp(escapeRegex(req.query.search), 'i');
-      filter.$or = [{ name: rx }, { sku: rx }, { barcode: rx }];
+      filter.$or = [{ name: rx }, { sku: rx }, { barcode: rx }, { code: rx }];
     }
     let products = await M.Product.find(filter).sort({ createdAt: -1 });
     const totals = await totalStockMap(req.businessId, products.map((p) => p._id));
@@ -637,10 +695,10 @@ function createApp(options = {}) {
 
   /* ----- parties ----- */
   registerCrud(t, '/customers', M.Customer,
-    ['name', 'phone', 'email', 'address', 'creditLimit', 'openingBalance'],
+    ['name', 'phone', 'email', 'address', 'companyName', 'city', 'nid', 'imageUrl', 'creditLimit', 'openingBalance', 'advanceBalance', 'assignedStaffId', 'artisanChargeType', 'chargeRate', 'note', 'isActive'],
     { required: ['name'], searchFields: ['name', 'phone', 'email'] });
   registerCrud(t, '/suppliers', M.Supplier,
-    ['name', 'phone', 'email', 'address', 'openingBalance'],
+    ['name', 'phone', 'email', 'address', 'companyName', 'city', 'nid', 'imageUrl', 'openingBalance', 'advanceBalance', 'assignedStaffId', 'artisanChargeType', 'chargeRate', 'note', 'isActive'],
     { required: ['name'], readRoles: adminManager, searchFields: ['name', 'phone', 'email'] });
 
   async function getParty(req, kind) {
@@ -668,7 +726,13 @@ function createApp(options = {}) {
     const payment = await M.PartyPayment.create({
       businessId: req.businessId, partyType: 'customer', partyId: customer._id,
       amount: round2(amount), method: method || 'cash', note: note || '',
+      accountId: req.body.accountId && isId(req.body.accountId) ? req.body.accountId : null,
+      reference: req.body.reference || '', entryBy: req.userId,
+      kind: req.body.kind || 'collection', date: req.body.date || undefined,
     });
+    await recordAccountTxn(req, { accountId: payment.accountId, direction: 'in', amount: payment.amount,
+      type: 'due_collection', refId: payment._id, partyId: customer._id, reference: payment.reference,
+      note: note || `Due collection from ${customer.name}` });
     const { balance } = await customerLedger(req.businessId, customer);
     res.status(201).json({ data: { payment, balance } });
   }));
@@ -679,7 +743,12 @@ function createApp(options = {}) {
     const payment = await M.PartyPayment.create({
       businessId: req.businessId, partyType: 'supplier', partyId: supplier._id,
       amount: round2(amount), method: method || 'cash', note: note || '',
+      accountId: req.body.accountId && isId(req.body.accountId) ? req.body.accountId : null,
+      reference: req.body.reference || '', entryBy: req.userId, date: req.body.date || undefined,
     });
+    await recordAccountTxn(req, { accountId: payment.accountId, direction: 'out', amount: payment.amount,
+      type: 'supplier_payment', refId: payment._id, partyId: supplier._id, reference: payment.reference,
+      note: note || `Payment to ${supplier.name}` });
     const { balance } = await supplierLedger(req.businessId, supplier);
     res.status(201).json({ data: { payment, balance } });
   }));
@@ -704,7 +773,7 @@ function createApp(options = {}) {
       ? payments.map((p) => {
           if (!PAYMENT_METHODS.includes(p.method)) throw badRequest(`Invalid payment method: ${p.method}`);
           if (!(Number(p.amount) >= 0)) throw badRequest('Payment amount must be non-negative');
-          return { method: p.method, amount: round2(p.amount) };
+          return { method: p.method, amount: round2(p.amount), accountId: p.accountId && isId(p.accountId) ? p.accountId : null, reference: p.reference || '' };
         })
       : [{ method: 'cash', amount: total }];
     const tendered = round2(list.filter((p) => p.method !== 'due').reduce((a, p) => a + p.amount, 0));
@@ -754,12 +823,12 @@ function createApp(options = {}) {
     }
   }
 
-  t.post('/sales', anyRole, h(async (req, res) => {
-    const body = req.body || {};
+  async function createSale(req, body) {
+    body = body || {};
     // Offline-sync idempotency: a replayed sale returns the original, no double deduction.
     if (body.offlineId) {
       const existing = await M.Sale.findOne({ businessId: req.businessId, offlineId: String(body.offlineId) });
-      if (existing) return res.json({ data: existing });
+      if (existing) return { sale: existing, replay: true };
     }
     const byId = await loadProducts(req, body.items);
     let store = null;
@@ -776,34 +845,59 @@ function createApp(options = {}) {
       customer = await M.Customer.findOne({ _id: body.customerId, businessId: req.businessId });
       if (!customer) throw notFound('Customer not found');
     }
+    let party = null;
+    if (body.partyId) {
+      if (!isId(body.partyId)) throw badRequest('partyId must be a valid id');
+      party = await M.Party.findOne({ _id: body.partyId, businessId: req.businessId });
+      if (!party) throw notFound('Party not found');
+    }
+    const priceType = ['sale', 'dealer', 'wholesale', 'online'].includes(body.priceType) ? body.priceType : 'sale';
 
     const items = body.items.map((item) => {
       const product = byId.get(String(item.productId));
       const qty = round3(item.qty);
-      const discount = round2(item.discount || 0);
+      const priceByType = { sale: product.salePrice, dealer: product.dealerPrice || product.salePrice,
+        wholesale: product.wholesalePrice || product.salePrice, online: product.onlinePrice || product.salePrice };
+      const rate = item.rate !== undefined ? Number(item.rate) : priceByType[priceType];
+      if (!(rate >= 0)) throw badRequest('Item rate must be non-negative');
+      const discount = round2((item.discount || 0) + (qty * rate * (Number(item.discountPercent) || 0)) / 100);
       // salePrice is per KG for sell-by-weight products, so qty(kg) * rate just works.
-      const amount = round2(qty * product.salePrice - discount);
+      const amount = round2(qty * rate - discount);
       return {
         productId: product._id, name: product.name, qty,
         unitType: product.sellByWeight ? 'kg' : product.unitType,
         sellByWeight: product.sellByWeight,
-        rate: product.salePrice, costPrice: product.costPrice, discount, amount,
+        rate, costPrice: product.costPrice, discount,
+        discountPercent: Number(item.discountPercent) || 0,
+        variantId: item.variantId || '', serialNumber: item.serialNumber || '', amount,
       };
     });
     const subtotal = round2(items.reduce((a, i) => a + i.qty * i.rate, 0));
     const itemDiscounts = round2(items.reduce((a, i) => a + i.discount, 0));
-    const discount = round2(itemDiscounts + (Number(body.discount) || 0));
+    const discountPercent = Number(body.discountPercent) || 0;
+    const discountAmount = round2((Number(body.discountAmount ?? body.discount) || 0)
+      + ((subtotal - itemDiscounts) * discountPercent) / 100);
+    const discount = round2(itemDiscounts + discountAmount);
     if (discount > subtotal) throw badRequest('Discount exceeds subtotal');
-    const taxRateBps = body.taxRateBps !== undefined ? Number(body.taxRateBps) : (req.business.taxRateBps || 0);
-    const tax = round2(((subtotal - discount) * taxRateBps) / 10000);
-    const total = round2(subtotal - discount + tax);
+    const extraCharges = Array.isArray(body.extraCharges)
+      ? body.extraCharges.map((c) => ({ title: String(c.title || 'Extra'), amount: round2(c.amount || 0) })) : [];
+    const extraChargesTotal = round2(extraCharges.reduce((a, c) => a + c.amount, 0)
+      + (Number(body.extraChargesTotal) || 0));
+    const taxRateBps = body.taxRateBps !== undefined ? Number(body.taxRateBps)
+      : (body.taxRatePercent !== undefined ? Number(body.taxRatePercent) * 100 : (req.business.taxRateBps || 0));
+    const taxInclusive = body.taxInclusive === true || body.taxType === 'inclusive';
+    const taxable = subtotal - discount + extraChargesTotal;
+    const tax = taxInclusive
+      ? round2(taxable - taxable / (1 + taxRateBps / 10000))
+      : round2((taxable * taxRateBps) / 10000);
+    const total = round2(taxInclusive ? taxable : taxable + tax);
     if (store) await assertStock(req, body.items, byId, 'store', store._id);
     else if (items.some((i) => byId.get(String(i.productId)).trackStock)) {
       throw badRequest('No store exists to deduct stock from; create a store first');
     }
 
     const { payments, paid, due, change } = normalizePayments(body.payments, total);
-    if (due > 0 && !customer) throw badRequest('A customer is required for a due (baki) sale');
+    if (due > 0 && !customer && !party) throw badRequest('A customer or party is required for a due (baki) sale');
 
     const business = await M.Business.findByIdAndUpdate(
       req.businessId, { $inc: { invoiceSeq: 1 } }, { returnDocument: 'after' },
@@ -814,14 +908,19 @@ function createApp(options = {}) {
     try {
       sale = await M.Sale.create({
         businessId: req.businessId, storeId: store ? store._id : null,
-        customerId: customer ? customer._id : null, invoiceNo, items,
-        subtotal, discount, tax, taxRateBps, total, paid, due, change, payments,
+        customerId: customer ? customer._id : null, partyId: party ? party._id : null,
+        walkInName: body.walkInName || '', walkInPhone: body.walkInPhone || '',
+        invoiceNo, items, subtotal, discount, discountPercent, discountAmount,
+        extraCharges, extraChargesTotal, tax, taxRateBps, total, paid, due, change, payments,
+        assignedStaffId: body.assignedStaffId && isId(body.assignedStaffId) ? body.assignedStaffId : null,
+        entryBy: req.userId, priceType,
+        dueDate: body.dueDate || null, date: body.date || undefined,
         note: body.note || '', offlineId: body.offlineId ? String(body.offlineId) : undefined,
       });
     } catch (err) {
       if (err.code === 11000 && body.offlineId) { // concurrent replay of same offline sale
         const existing = await M.Sale.findOne({ businessId: req.businessId, offlineId: String(body.offlineId) });
-        if (existing) return res.json({ data: existing });
+        if (existing) return { sale: existing, replay: true };
       }
       throw err;
     }
@@ -834,7 +933,21 @@ function createApp(options = {}) {
         });
       }
     }
-    res.status(201).json({ data: sale });
+    for (const pay of payments) {
+      if (pay.method !== 'due' && pay.amount > 0) {
+        await recordAccountTxn(req, {
+          accountId: pay.accountId, direction: 'in', amount: pay.amount, type: 'sale',
+          reference: invoiceNo, refId: sale._id, partyId: sale.customerId || sale.partyId,
+          note: `Sale ${invoiceNo} (${pay.method})`,
+        });
+      }
+    }
+    return { sale };
+  }
+
+  t.post('/sales', anyRole, h(async (req, res) => {
+    const { sale, replay } = await createSale(req, req.body);
+    res.status(replay ? 200 : 201).json({ data: sale });
   }));
 
   t.get('/sales', anyRole, h(async (req, res) => {
@@ -843,6 +956,9 @@ function createApp(options = {}) {
     if (range) filter.date = range;
     if (req.query.customerId && isId(req.query.customerId)) filter.customerId = req.query.customerId;
     if (req.query.storeId && isId(req.query.storeId)) filter.storeId = req.query.storeId;
+    if (req.query.partyId && isId(req.query.partyId)) filter.partyId = req.query.partyId;
+    if (req.query.status) filter.status = req.query.status;
+    if (req.query.search) filter.invoiceNo = new RegExp(escapeRegex(req.query.search), 'i');
     await listResponse(req, res, M.Sale, filter, { date: -1 });
   }));
 
@@ -853,7 +969,8 @@ function createApp(options = {}) {
     return sale;
   }
 
-  t.get('/sales/:id', anyRole, h(async (req, res) => {
+  t.get('/sales/:id', anyRole, h(async (req, res, next) => {
+    if (req.params.id === 'drafts') return next(); // /sales/drafts registered in phase1
     res.json({ data: await getSale(req) });
   }));
 
@@ -944,7 +1061,7 @@ function createApp(options = {}) {
 
   /* ----- purchases & purchase orders ----- */
 
-  async function createPurchase(req, { supplierId, locationType, locationId, items, payments, note, purchaseOrderId }) {
+  async function createPurchase(req, { supplierId, locationType, locationId, items, payments, note, purchaseOrderId, partyId, discount, discountPercent, extraCharges, taxRateBps, assignedStaffId, dueDate, date }) {
     const byId = await loadProducts(req, items);
     const lines = items.map((item) => {
       const product = byId.get(String(item.productId));
@@ -957,16 +1074,36 @@ function createApp(options = {}) {
         sellByWeight: product.sellByWeight, costPrice, amount: round2(qty * costPrice),
       };
     });
-    const total = round2(lines.reduce((a, i) => a + i.amount, 0));
+    const subtotal = round2(lines.reduce((a, i) => a + i.amount, 0));
+    const charges = Array.isArray(extraCharges)
+      ? extraCharges.map((c) => ({ title: String(c.title || 'Extra'), amount: round2(c.amount || 0) })) : [];
+    const extraChargesTotal = round2(charges.reduce((a, c) => a + c.amount, 0));
+    const discountTotal = round2((Number(discount) || 0) + (subtotal * (Number(discountPercent) || 0)) / 100);
+    const tax = round2(((subtotal - discountTotal) * (Number(taxRateBps) || 0)) / 10000);
+    const total = round2(subtotal - discountTotal + extraChargesTotal + tax);
     const norm = normalizePayments(payments, total);
+    const bizDoc = await M.Business.findByIdAndUpdate(
+      req.businessId, { $inc: { purchaseInvoiceSeq: 1 } }, { returnDocument: 'after' },
+    );
+    const invoiceNo = `${(bizDoc && bizDoc.purchaseInvoicePrefix) || 'PUR'}-${String(bizDoc ? bizDoc.purchaseInvoiceSeq : 1).padStart(4, '0')}`;
     const purchase = await M.Purchase.create({
-      businessId: req.businessId, supplierId: supplierId || null,
+      businessId: req.businessId, supplierId: supplierId || null, partyId: partyId || null, invoiceNo,
       locationType, locationId,
       storeId: locationType === 'store' ? locationId : null,
       warehouseId: locationType === 'warehouse' ? locationId : null,
-      items: lines, subtotal: total, total, paid: norm.paid, due: norm.due,
+      items: lines, subtotal, discount: discountTotal, discountPercent: Number(discountPercent) || 0,
+      extraCharges: charges, extraChargesTotal, tax, total, paid: norm.paid, due: norm.due,
+      assignedStaffId: assignedStaffId && isId(assignedStaffId) ? assignedStaffId : null,
+      entryBy: req.userId, dueDate: dueDate || null, date: date || undefined,
       payments: norm.payments, note: note || '', purchaseOrderId: purchaseOrderId || null,
     });
+    for (const pay of norm.payments) {
+      if (pay.method !== 'due' && pay.amount > 0) {
+        await recordAccountTxn(req, { accountId: pay.accountId, direction: 'out', amount: pay.amount,
+          type: 'purchase', reference: invoiceNo, refId: purchase._id,
+          partyId: supplierId || partyId || null, note: `Purchase ${invoiceNo} (${pay.method})` });
+      }
+    }
     for (const line of lines) {
       if (!byId.get(String(line.productId)).trackStock) continue;
       await adjustStock({
@@ -995,9 +1132,19 @@ function createApp(options = {}) {
       if (!supplier) throw notFound('Supplier not found');
       supplierId = supplier._id;
     }
+    let partyId = null;
+    if (body.partyId) {
+      if (!isId(body.partyId)) throw badRequest('partyId must be a valid id');
+      const party = await M.Party.findOne({ _id: body.partyId, businessId: req.businessId });
+      if (!party) throw notFound('Party not found');
+      partyId = party._id;
+    }
     const purchase = await createPurchase(req, {
-      supplierId, locationType, locationId, items: body.items,
-      payments: body.payments, note: body.note,
+      supplierId, partyId, locationType, locationId, items: body.items,
+      payments: body.payments, note: body.note, discount: body.discount,
+      discountPercent: body.discountPercent, extraCharges: body.extraCharges,
+      taxRateBps: body.taxRateBps, assignedStaffId: body.assignedStaffId,
+      dueDate: body.dueDate, date: body.date,
     });
     res.status(201).json({ data: purchase });
   }));
@@ -1071,9 +1218,16 @@ function createApp(options = {}) {
   });
 
   /* ----- expenses ----- */
-  registerCrud(t, '/expenses', M.Expense, ['title', 'category', 'amount', 'date', 'method', 'note'], {
-    required: ['title', 'amount'], readRoles: adminManager, searchFields: ['title', 'category'],
-  });
+  registerCrud(t, '/expenses', M.Expense,
+    ['title', 'category', 'categoryId', 'amount', 'date', 'method', 'note', 'purpose', 'accountId', 'reference'], {
+      required: ['title', 'amount'], readRoles: adminManager, searchFields: ['title', 'category'],
+      beforeSave: (req, data) => { data.entryBy = req.userId; },
+      afterCreate: async (req, doc) => {
+        await recordAccountTxn(req, { accountId: doc.accountId, direction: 'out', amount: doc.amount,
+          type: 'expense', category: doc.category, reference: doc.reference, refId: doc._id,
+          note: doc.title, date: doc.date });
+      },
+    });
 
   /* ----- reports ----- */
 
@@ -1277,7 +1431,7 @@ function createApp(options = {}) {
 
   api.get('/public/store/:slug', h(async (req, res) => {
     const business = await storeBySlug(req.params.slug);
-    const products = await M.Product.find({ businessId: business._id }).sort({ name: 1 });
+    const products = await M.Product.find({ businessId: business._id, onlineShop: { $ne: false }, isActive: { $ne: false } }).sort({ name: 1 });
     const totals = await totalStockMap(business._id, products.map((p) => p._id));
     res.json({
       data: {
@@ -1286,7 +1440,8 @@ function createApp(options = {}) {
           slug: business.onlineStore.slug, tagline: business.onlineStore.tagline,
         },
         products: products.map((p) => ({
-          id: String(p._id), name: p.name, salePrice: p.salePrice,
+          id: String(p._id), name: p.name, salePrice: p.onlinePrice || p.salePrice,
+          description: p.description, isFeatured: p.isFeatured, categoryId: p.categoryId ? String(p.categoryId) : null,
           sellByWeight: p.sellByWeight, unitType: p.unitType, imageUrl: p.imageUrl,
           inStock: !p.trackStock || (totals.get(String(p._id)) || 0) > 0,
         })),
@@ -1310,11 +1465,29 @@ function createApp(options = {}) {
         rate: product.salePrice, amount: round2(qty * product.salePrice),
       };
     });
+    const subtotal = round2(lines.reduce((a, i) => a + i.amount, 0));
+    let discount = 0; let promoCode = '';
+    if (req.body.promoCode) {
+      const promo = await M.PromoCode.findOne({
+        businessId: business._id, code: String(req.body.promoCode).toUpperCase(), isActive: true,
+      });
+      if (!promo) throw badRequest('Invalid promo code');
+      if (promo.expiresAt && promo.expiresAt < new Date()) throw badRequest('Promo code has expired');
+      if (promo.usageLimit && promo.usedCount >= promo.usageLimit) throw badRequest('Promo code usage limit reached');
+      if (subtotal < (promo.minOrderAmount || 0)) throw badRequest('Order amount is below the promo minimum');
+      discount = round2(promo.discountAmount || (subtotal * (promo.discountPercent || 0)) / 100);
+      if (promo.maxDiscount) discount = Math.min(discount, promo.maxDiscount);
+      promoCode = promo.code;
+      promo.usedCount += 1; await promo.save();
+    }
+    const deliveryCharge = round2(Number(req.body.deliveryCharge) || 0);
     const order = await M.OnlineOrder.create({
       businessId: business._id, customerName: String(customerName).trim(),
       phone: String(phone), address: address || '', items: lines,
-      total: round2(lines.reduce((a, i) => a + i.amount, 0)),
-      paymentMethod: 'cod', status: 'pending',
+      subtotal, discount, deliveryCharge, promoCode,
+      customerEmail: req.body.customerEmail || '', city: req.body.city || '', note: req.body.note || '',
+      total: round2(subtotal - discount + deliveryCharge),
+      paymentMethod: req.body.paymentMethod || 'cod', status: 'pending',
     });
     res.status(201).json({ data: order });
   }));
@@ -1328,7 +1501,7 @@ function createApp(options = {}) {
   t.patch('/online-orders/:id', adminManager, h(async (req, res) => {
     if (!isId(req.params.id)) throw notFound('Online order not found');
     const { status } = req.body || {};
-    if (!['pending', 'confirmed', 'delivered', 'cancelled'].includes(status)) {
+    if (status !== undefined && !['pending', 'confirmed', 'delivered', 'cancelled', 'shipped', 'returned'].includes(status)) {
       throw badRequest('A valid status is required');
     }
     const order = await M.OnlineOrder.findOne({ _id: req.params.id, businessId: req.businessId });
@@ -1363,7 +1536,10 @@ function createApp(options = {}) {
       }
       order.stockDeducted = false;
     }
-    order.status = status;
+    if (status !== undefined) order.status = status;
+    for (const f of ['paymentStatus', 'trackingNo', 'note', 'deliveryCharge']) {
+      if (req.body[f] !== undefined) order[f] = req.body[f];
+    }
     await order.save();
     res.json({ data: order });
   }));
@@ -1419,6 +1595,14 @@ function createApp(options = {}) {
     if (!notification) throw notFound('Notification not found');
     res.json({ data: notification });
   }));
+
+  /* ----- Phase 1 modules (parties/accounts/HRM/reports/shop/settings/...) ----- */
+  registerPhase1(t, {
+    M, adminManager, anyRole, requireRole, requirePermission, isId,
+    adjustStock, stockAt, totalStockMap, lowStockList, defaultStore, resolveLocation,
+    loadProducts, assertStock, createSale, createPurchase, duesSummary,
+    customerLedger, supplierLedger, periodData, publicUser,
+  });
 
   /* ----- static Flutter web build + SPA fallback ----- */
   const publicDir = options.publicDir || path.join(__dirname, '..', 'public');
