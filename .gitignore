@@ -1,0 +1,8 @@
+node_modules/
+.data/
+.data-test/
+app/build/
+app/.dart_tool/
+app/.pub-cache/
+*.apk
+.env
